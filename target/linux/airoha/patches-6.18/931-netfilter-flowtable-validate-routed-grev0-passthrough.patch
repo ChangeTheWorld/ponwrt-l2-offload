@@ -1,0 +1,393 @@
+Subject: [PATCH] netfilter: flowtable: validate routed GREv0 passthrough
+
+Validate the GRE version when enrolling the flow and on software lookup.
+Require both directions, ordinary unicast routes and plain IP headers for
+routed GRE. Reject PPTP Call-ID matches in either direction.
+
+Reuse the ESP route, XFRM and timeout checks for peer-wide GRE. Permit
+outer IPv6 address translation and omit TCP/UDP port actions for these
+flows. Keep IPv4 GRE NAT on the regular forwarding path.
+
+---
+ include/net/netfilter/nf_flow_table.h | 10 ++++--
+ net/netfilter/Kconfig                 |  5 ++-
+ net/netfilter/nf_flow_table_core.c    | 21 ++++++++-----
+ net/netfilter/nf_flow_table_ip.c      | 38 +++++++++++-----------
+ net/netfilter/nf_flow_table_offload.c |  6 ++--
+ net/netfilter/nf_flow_table_path.c    | 13 ++++----
+ net/netfilter/nft_flow_offload.c      | 59 ++++++++++++++++++++---------------
+ 7 files changed, 88 insertions(+), 64 deletions(-)
+
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index 3cd2fa5..12a032d 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -300,8 +300,14 @@ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
+ void flow_offload_refresh(struct nf_flowtable *flow_table,
+ 			  struct flow_offload *flow, bool force);
+ 
+-/* A peer-wide ESP entry cannot represent per-packet XFRM selectors. */
+-static inline bool nf_flow_esp_xfrm_ok(const struct net *net)
++static inline bool nf_flow_is_passthrough(u8 proto)
++{
++	return (proto == IPPROTO_ESP && IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP)) ||
++	       (proto == IPPROTO_GRE && IS_ENABLED(CONFIG_NF_CT_PROTO_GRE));
++}
++
++/* A peer-wide passthrough entry cannot represent per-packet XFRM selectors. */
++static inline bool nf_flow_passthrough_xfrm_ok(const struct net *net)
+ {
+ #ifdef CONFIG_XFRM
+ 	return !READ_ONCE(net->xfrm.policy_count[XFRM_POLICY_FWD]) &&
+diff --git a/net/netfilter/Kconfig b/net/netfilter/Kconfig
+index a3c7c80..4f420ea 100644
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
+@@ -204,7 +204,10 @@ config NF_CONNTRACK_OVS
+ 	bool
+ 
+ config NF_CT_PROTO_GRE
+-	bool
++	bool "GRE protocol connection tracking support"
++	help
++	  Enable connection tracking for Generic Routing Encapsulation (GRE).
++	  This also enables GREv0 passthrough in Netfilter flow tables.
+ 
+ config NF_CT_PROTO_SCTP
+ 	bool 'SCTP protocol connection tracking support'
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+index 44155ec..5ac656f 100644
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -194,11 +194,17 @@ static void flow_offload_fixup_tcp(struct nf_conn *ct, u8 tcp_state)
+ 	spin_unlock_bh(&ct->lock);
+ }
+ 
+-static unsigned int nf_flow_esp_ct_timeout(const struct nf_conn *ct)
++static unsigned int nf_flow_passthrough_ct_timeout(const struct nf_conn *ct)
+ {
+ 	const unsigned int *timeouts;
+ 	unsigned int timeout;
+ 
++	if (nf_ct_protonum(ct) == IPPROTO_GRE) {
++		if (test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
++			return READ_ONCE(ct->proto.gre.stream_timeout);
++		return READ_ONCE(ct->proto.gre.timeout);
++	}
++
+ 	rcu_read_lock();
+ 	timeouts = nf_ct_timeout_lookup(ct);
+ 	if (!timeouts)
+@@ -248,8 +254,8 @@ static void flow_offload_fixup_ct(struct flow_offload *flow)
+ 		timeout = READ_ONCE(tn->timeouts[state]);
+ 		expired = nf_flow_has_expired(flow);
+ 		offload_timeout = READ_ONCE(tn->offload_timeout);
+-	} else if (IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && l4num == IPPROTO_ESP) {
+-		timeout = nf_flow_esp_ct_timeout(ct);
++	} else if (nf_flow_is_passthrough(l4num)) {
++		timeout = nf_flow_passthrough_ct_timeout(ct);
+ 		expired = nf_flow_has_expired(flow);
+ 		offload_timeout = min_t(u32, NF_FLOW_TIMEOUT, timeout);
+ 	} else {
+@@ -342,8 +348,8 @@ unsigned long flow_offload_get_timeout(struct flow_offload *flow)
+ 		struct nf_udp_net *tn = nf_udp_pernet(net);
+ 
+ 		timeout = tn->offload_timeout;
+-	} else if (IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && l4num == IPPROTO_ESP) {
+-		timeout = min_t(u32, NF_FLOW_TIMEOUT, nf_flow_esp_ct_timeout(flow->ct));
++	} else if (nf_flow_is_passthrough(l4num)) {
++		timeout = min_t(u32, NF_FLOW_TIMEOUT, nf_flow_passthrough_ct_timeout(flow->ct));
+ 	}
+ 
+ 	return timeout;
+@@ -425,8 +431,8 @@ EXPORT_SYMBOL_GPL(flow_offload_teardown);
+ 
+ static bool nf_flow_xfrm_blocked(const struct flow_offload *flow)
+ {
+-	return IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && nf_ct_protonum(flow->ct) == IPPROTO_ESP &&
+-	       !nf_flow_esp_xfrm_ok(nf_ct_net(flow->ct));
++	return nf_flow_is_passthrough(nf_ct_protonum(flow->ct)) &&
++	       !nf_flow_passthrough_xfrm_ok(nf_ct_net(flow->ct));
+ }
+ 
+ struct flow_offload_tuple_rhash *
+@@ -568,6 +574,7 @@ static void nf_flow_table_extend_ct_timeout(struct nf_conn *ct)
+ 
+ 		switch (l4proto) {
+ 		case IPPROTO_UDP:
++		case IPPROTO_GRE:
+ 		case IPPROTO_ESP:
+ 			new_timeout = NF_CT_DAY;
+ 			break;
+diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
+index e19088e..19a3732 100644
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -25,7 +25,7 @@ static int nf_flow_state_check(struct flow_offload *flow, int proto,
+ {
+ 	struct tcphdr *tcph;
+ 
+-	if (IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && proto == IPPROTO_ESP && skb_sec_path(skb))
++	if (nf_flow_is_passthrough(proto) && skb_sec_path(skb))
+ 		return -1;
+ 
+ 	if (proto != IPPROTO_TCP)
+@@ -200,25 +200,26 @@ static int nf_flow_tuple_ip(struct nf_flowtable_ctx *ctx, struct sk_buff *skb,
+ 
+ 	ipproto = iph->protocol;
+ 	switch (ipproto) {
+-	case IPPROTO_ESP:
+-		if (!IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) || iph->version != 4 ||
+-		    ip_fast_csum((u8 *)iph, iph->ihl) ||
+-		    ntohs(iph->tot_len) < sizeof(*iph) + sizeof(struct ip_esp_hdr) ||
+-		    ntohs(iph->tot_len) > skb->len - ctx->offset)
++	case IPPROTO_GRE:
++	case IPPROTO_ESP: {
++		unsigned int len = ntohs(iph->tot_len);
++
++		ctx->hdrsize = ipproto == IPPROTO_GRE ? sizeof(struct gre_base_hdr) :
++						       sizeof(struct ip_esp_hdr);
++		if (!nf_flow_is_passthrough(ipproto) ||
++		    iph->version != 4 || ip_fast_csum((u8 *)iph, iph->ihl) ||
++		    len < sizeof(*iph) + ctx->hdrsize ||
++		    len > skb->len - ctx->offset)
+ 			return -1;
+-		ctx->hdrsize = sizeof(struct ip_esp_hdr);
++
+ 		break;
++	}
+ 	case IPPROTO_TCP:
+ 		ctx->hdrsize = sizeof(struct tcphdr);
+ 		break;
+ 	case IPPROTO_UDP:
+ 		ctx->hdrsize = sizeof(struct udphdr);
+ 		break;
+-#ifdef CONFIG_NF_CT_PROTO_GRE
+-	case IPPROTO_GRE:
+-		ctx->hdrsize = sizeof(struct gre_base_hdr);
+-		break;
+-#endif
+ 	default:
+ 		return -1;
+ 	}
+@@ -643,12 +644,14 @@ static int nf_flow_tuple_ipv6(struct nf_flowtable_ctx *ctx, struct sk_buff *skb,
+ 
+ 	nexthdr = ip6h->nexthdr;
+ 	switch (nexthdr) {
++	case IPPROTO_GRE:
+ 	case IPPROTO_ESP:
+-		if (!IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) || ip6h->version != 6 ||
+-		    ntohs(ip6h->payload_len) < sizeof(struct ip_esp_hdr) ||
++		ctx->hdrsize = nexthdr == IPPROTO_GRE ? sizeof(struct gre_base_hdr) :
++						       sizeof(struct ip_esp_hdr);
++		if (!nf_flow_is_passthrough(nexthdr) || ip6h->version != 6 ||
++		    ntohs(ip6h->payload_len) < ctx->hdrsize ||
+ 		    ntohs(ip6h->payload_len) > skb->len - thoff)
+ 			return -1;
+-		ctx->hdrsize = sizeof(struct ip_esp_hdr);
+ 		break;
+ 	case IPPROTO_TCP:
+ 		ctx->hdrsize = sizeof(struct tcphdr);
+@@ -656,11 +659,6 @@ static int nf_flow_tuple_ipv6(struct nf_flowtable_ctx *ctx, struct sk_buff *skb,
+ 	case IPPROTO_UDP:
+ 		ctx->hdrsize = sizeof(struct udphdr);
+ 		break;
+-#ifdef CONFIG_NF_CT_PROTO_GRE
+-	case IPPROTO_GRE:
+-		ctx->hdrsize = sizeof(struct gre_base_hdr);
+-		break;
+-#endif
+ 	default:
+ 		return -1;
+ 	}
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index e69b3da..7f2bd3c 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -793,17 +793,19 @@ int nf_flow_rule_route_ipv6(struct net *net, struct flow_offload *flow,
+ 			    enum flow_offload_tuple_dir dir,
+ 			    struct nf_flow_rule *flow_rule)
+ {
++	bool has_ports = flow_offload_l4proto(flow);
++
+ 	if (nf_flow_rule_route_common(net, flow, dir, flow_rule) < 0)
+ 		return -1;
+ 
+ 	if (test_bit(NF_FLOW_SNAT, &flow->flags)) {
+ 		if (flow_offload_ipv6_snat(net, flow, dir, flow_rule) < 0 ||
+-		    flow_offload_port_snat(net, flow, dir, flow_rule) < 0)
++		    (has_ports && flow_offload_port_snat(net, flow, dir, flow_rule) < 0))
+ 			return -1;
+ 	}
+ 	if (test_bit(NF_FLOW_DNAT, &flow->flags)) {
+ 		if (flow_offload_ipv6_dnat(net, flow, dir, flow_rule) < 0 ||
+-		    flow_offload_port_dnat(net, flow, dir, flow_rule) < 0)
++		    (has_ports && flow_offload_port_dnat(net, flow, dir, flow_rule) < 0))
+ 			return -1;
+ 	}
+ 
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+index 3925d15..441d67f 100644
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -270,7 +270,7 @@ static int nft_dev_forward_path(struct nf_flow_route *route,
+ 	return 0;
+ }
+ 
+-static bool nft_flow_esp_unicast(const struct dst_entry *dst, u8 family)
++static bool nft_flow_passthrough_unicast(const struct dst_entry *dst, u8 family)
+ {
+ 	if (dst_xfrm(dst))
+ 		return false;
+@@ -283,8 +283,8 @@ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 		   struct nf_flow_route *route, enum ip_conntrack_dir dir,
+ 		   struct nft_flowtable *ft)
+ {
+-	bool esp = IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && nf_ct_protonum(ct) == IPPROTO_ESP;
+ 	struct dst_entry *this_dst = skb_dst(pkt->skb);
++	bool passthrough = nf_flow_is_passthrough(nf_ct_protonum(ct));
+ 	struct dst_entry *other_dst = NULL;
+ 	struct flowi fl;
+ 
+@@ -310,8 +310,8 @@ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 		break;
+ 	}
+ 
+-	if (esp)
+-		fl.flowi_proto = IPPROTO_ESP;
++	if (passthrough)
++		fl.flowi_proto = nf_ct_protonum(ct);
+ 
+ 	if (!dst_hold_safe(this_dst))
+ 		return -ENOENT;
+@@ -324,8 +324,9 @@ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 
+ 	nft_default_forward_path(route, this_dst, dir);
+ 	nft_default_forward_path(route, other_dst, !dir);
+-	if (esp && (!nft_flow_esp_unicast(this_dst, nft_pf(pkt)) ||
+-		    !nft_flow_esp_unicast(other_dst, nft_pf(pkt))))
++	if (passthrough &&
++	    (!nft_flow_passthrough_unicast(this_dst, nft_pf(pkt)) ||
++	     !nft_flow_passthrough_unicast(other_dst, nft_pf(pkt))))
+ 		goto err_dst_release;
+ 
+ 	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
+diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
+index 13ba1c6..583ee29 100644
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -10,6 +10,7 @@
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_tables.h>
+ #include <net/dsfield.h>
++#include <net/gre.h>
+ #include <net/ip.h>
+ #include <net/flow.h>
+ #include <net/netfilter/nf_tables.h>
+@@ -60,35 +61,36 @@ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+ 	return false;
+ }
+ 
+-static bool nft_flow_esp_packet(const struct nft_pktinfo *pkt,
+-				const struct nf_conn *ct)
++static bool nft_flow_passthrough_packet(const struct nft_pktinfo *pkt, u8 proto)
+ {
+ 	const struct sk_buff *skb = pkt->skb;
++	struct gre_base_hdr _greh, *greh;
++	unsigned int thoff;
+ 
+-	if (!IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) ||
+-	    !test_bit(IPS_SEEN_REPLY_BIT, &ct->status) ||
+-	    ct->status & IPS_FIXED_TIMEOUT || !nf_flow_esp_xfrm_ok(nft_net(pkt)))
+-		return false;
+-
+-	/* RELATED errors carry the quoted ESP connection on an ICMP skb. */
++	/* RELATED errors carry the quoted connection on an ICMP skb. */
+ 	switch (nft_pf(pkt)) {
+ 	case NFPROTO_IPV4:
+-		if (ip_hdr(skb)->protocol != IPPROTO_ESP ||
++		if (ip_hdr(skb)->protocol != proto ||
+ 		    ip_hdrlen(skb) != sizeof(struct iphdr) ||
+-		    ip_is_fragment(ip_hdr(skb)) || IPCB(skb)->frag_max_size ||
+-		    (ct->status & IPS_NAT_MASK))
++		    ip_is_fragment(ip_hdr(skb)) || IPCB(skb)->frag_max_size)
+ 			return false;
++		thoff = skb_network_offset(skb) + sizeof(struct iphdr);
+ 		break;
+ 	case NFPROTO_IPV6:
+-		if (ipv6_hdr(skb)->nexthdr != IPPROTO_ESP ||
++		if (ipv6_hdr(skb)->nexthdr != proto ||
+ 		    (IP6CB(skb)->flags & IP6SKB_FRAGMENTED))
+ 			return false;
++		thoff = skb_network_offset(skb) + sizeof(struct ipv6hdr);
+ 		break;
+ 	default:
+ 		return false;
+ 	}
+ 
+-	return skb->len >= nft_thoff(pkt) + sizeof(struct ip_esp_hdr);
++	if (proto == IPPROTO_ESP)
++		return skb->len >= thoff + sizeof(struct ip_esp_hdr);
++
++	greh = skb_header_pointer(skb, thoff, sizeof(_greh), &_greh);
++	return greh && (greh->flags & GRE_VERSION) == GRE_VERSION_0;
+ }
+ 
+ static void flow_offload_ct_tcp(struct nf_conn *ct)
+@@ -130,6 +132,7 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 	enum ip_conntrack_dir dir;
+ 	struct nf_conn *ct;
+ 	int ret;
++	u8 proto;
+ 
+ 	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
+ 		goto out;
+@@ -138,7 +141,8 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 	if (!ct)
+ 		goto out;
+ 
+-	switch (ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum) {
++	proto = nf_ct_protonum(ct);
++	switch (proto) {
+ 	case IPPROTO_TCP:
+ 		tcph = skb_header_pointer(pkt->skb, nft_thoff(pkt),
+ 					  sizeof(_tcph), &_tcph);
+@@ -148,23 +152,26 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 		break;
+ 	case IPPROTO_UDP:
+ 		break;
+-	case IPPROTO_ESP:
+-		if (!nft_flow_esp_packet(pkt, ct))
+-			goto out;
+-		break;
+-#ifdef CONFIG_NF_CT_PROTO_GRE
+ 	case IPPROTO_GRE: {
+-		struct nf_conntrack_tuple *tuple;
++		const struct nf_conntrack_tuple *orig, *reply;
+ 
+-		if (ct->status & IPS_NAT_MASK)
++		orig = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
++		reply = nf_ct_tuple(ct, IP_CT_DIR_REPLY);
++		if (orig->src.u.gre.key || orig->dst.u.gre.key ||
++		    reply->src.u.gre.key || reply->dst.u.gre.key)
+ 			goto out;
+-		tuple = &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
+-		/* No support for GRE v1 */
+-		if (tuple->src.u.gre.key || tuple->dst.u.gre.key)
++		fallthrough;
++	}
++	case IPPROTO_ESP:
++		if (!nf_flow_is_passthrough(proto) ||
++		    !test_bit(IPS_SEEN_REPLY_BIT, &ct->status) ||
++		    ct->status & IPS_FIXED_TIMEOUT ||
++		    !nf_flow_passthrough_xfrm_ok(nft_net(pkt)) ||
++		    !nft_flow_passthrough_packet(pkt, proto))
++			goto out;
++		if ((ct->status & IPS_NAT_MASK) && nft_pf(pkt) != NFPROTO_IPV6)
+ 			goto out;
+ 		break;
+-	}
+-#endif
+ 	default:
+ 		goto out;
+ 	}
