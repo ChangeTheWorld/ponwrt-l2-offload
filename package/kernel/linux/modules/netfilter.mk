@@ -1239,7 +1239,7 @@ define KernelPackage/nf-conntrack-bridge
 endef
 
 define KernelPackage/nf-conntrack-bridge/description
- Native bridge connection tracking for nftables flow offload.
+ Track IPv4 and IPv6 connections for stateful nftables bridge filtering.
 endef
 
 $(eval $(call KernelPackage,nf-conntrack-bridge))
