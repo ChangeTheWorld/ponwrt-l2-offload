@@ -1,0 +1,2 @@
+# The PPE learns IPv6 peers automatically. IPv4 pairs use airoha_eth.grev0_peers.
+ct state established gre version 0 flow offload @ft;

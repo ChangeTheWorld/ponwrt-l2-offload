@@ -1,0 +1,2 @@
+# All ESP SPIs between the same IPv6 peers share one offloaded flow.
+ct state established ip6 nexthdr esp flow offload @ft;
