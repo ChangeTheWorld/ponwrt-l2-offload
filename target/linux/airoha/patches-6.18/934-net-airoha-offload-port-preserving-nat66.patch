@@ -1,0 +1,674 @@
+Subject: [PATCH] net: airoha: offload port-preserving IPv6 NAT on AN7581 and AN7583
+
+Select reverse-entry mode after firmware initialization. The PPE reads
+the translated source and destination addresses from the reverse flow
+entry. It can use this mode with IPv6 TCP, UDP, GREv0 and ESP.
+
+Compare each requested TCP or UDP port rewrite with the matched port.
+Return to software when a port changes. Pair rules using their cookies
+and wait for both learned SRAM slots before publishing reverse indices.
+Pin the entries while they refer to each other, and retire both when
+either rule goes away. Size the reservation table from the number of
+PPEs so the same code serves the single-bank AN7583 and dual-bank AN7581.
+
+OpenAI Codex assisted with implementation and patch preparation.
+
+---
+ drivers/net/ethernet/airoha/airoha_eth.h         |  19 +-
+ drivers/net/ethernet/airoha/airoha_ppe.c         | 383 +++++++++++++++++++++--
+ drivers/net/ethernet/airoha/airoha_ppe_debugfs.c |  12 +
+ drivers/net/ethernet/airoha/airoha_regs.h        |   1 +
+ 4 files changed, 385 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index fddbe36..d8be9bf 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -307,7 +307,7 @@ enum {
+ 	PPE_PKT_TYPE_IPV6_6RD = 7,
+ };
+ 
+-#define AIROHA_FOE_MAC_SMAC_ID		GENMASK(20, 16)
++#define AIROHA_FOE_MAC_SMAC_ID		GENMASK(19, 16)
+ #define AIROHA_FOE_MAC_PPPOE_ID		GENMASK(15, 0)
+ 
+ #define AIROHA_FOE_MAC_WDMA_QOS		GENMASK(15, 12)
+@@ -368,6 +368,12 @@ struct airoha_foe_mac_info {
+ #define AIROHA_FOE_TUNNEL			BIT(6)
+ #define AIROHA_FOE_TUNNEL_ID			GENMASK(5, 0)
+ 
++/* IPv6 reverse-entry translation uses the route's data and source MAC words. */
++#define AIROHA_FOE_IPV6_SNPT			BIT(5)
++#define AIROHA_FOE_IPV6_DNPT			BIT(4)
++#define AIROHA_FOE_IPV6_REV_IDX_HIGH		GENMASK(2, 0)
++#define AIROHA_FOE_IPV6_REV_IDX_LOW		GENMASK(31, 20)
++
+ #define AIROHA_FOE_TUNNEL_MTU			GENMASK(31, 16)
+ #define AIROHA_FOE_ACNT_GRP3			GENMASK(15, 9)
+ #define AIROHA_FOE_METER_GRP3			GENMASK(8, 5)
+@@ -567,6 +573,10 @@ struct airoha_flow_table_entry {
+ 
+ 	struct rhash_head node;
+ 	unsigned long cookie;
++	unsigned long nat66_peer_cookie;
++	struct airoha_flow_table_entry *nat66_peer;
++	u16 nat66_learned_hash;
++	bool nat66_rx_wlan;
+ 	/* Track the final egress GDM netdev for each flow. PON bearer mappings
+ 	 * can change after O5 recovery or OMCI reconfiguration, so invalidate
+ 	 * only FOEs attached to the affected PON egress device.
+@@ -729,6 +739,8 @@ struct airoha_ppe {
+ 
+ 	struct hlist_head *foe_flow;
+ 	u16 *foe_check_time;
++	u16 *nat66_slots;
++	struct delayed_work nat66_reclaim;
+ 
+ 	struct airoha_foe_stats *foe_stats;
+ 	dma_addr_t foe_stats_dma;
+@@ -821,6 +833,11 @@ static inline bool airoha_is_7583(struct airoha_eth *eth)
+ 	return eth->soc->version == 0x7583;
+ }
+ 
++static inline bool airoha_ppe_has_nat66(struct airoha_eth *eth)
++{
++	return airoha_is_7581(eth) || airoha_is_7583(eth);
++}
++
+ static inline bool airoha_qdma_is_lro_queue(struct airoha_queue *q)
+ {
+ 	struct airoha_qdma *qdma = q->qdma;
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index f5c9e6f..c4b319f 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -290,6 +290,8 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+ 		airoha_fe_wr(eth, REG_PPE_HASH_SEED(i), PPE_HASH_SEED);
+ 		airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
+ 				PPE_FLOW_CFG_IP6_6RD_MASK);
++		if (airoha_ppe_has_nat66(eth))
++			airoha_fe_clear(eth, REG_PPE_GLO_CFG(i), PPE_GLO_CFG_NPTV6_PREFIX_MODE);
+ 	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(eth->ports); i++) {
+@@ -375,6 +377,54 @@ static int airoha_ppe_flow_mangle_ipv4(const struct flow_action_entry *act,
+ 	return 0;
+ }
+ 
++static bool airoha_ppe_flow_preserves_ports(const struct flow_action_entry *act,
++					    const struct airoha_flow_data *data, u8 l4proto)
++{
++	__be32 mask = (__force __be32)act->mangle.mask;
++	u32 val = ntohl((__force __be32)act->mangle.val);
++
++	if (act->mangle.offset ||
++	    act->mangle.htype != (l4proto == IPPROTO_TCP ? FLOW_ACT_MANGLE_HDR_TYPE_TCP :
++							   FLOW_ACT_MANGLE_HDR_TYPE_UDP))
++		return false;
++
++	if (mask == htonl(0x0000ffff))
++		return val == (u32)ntohs(data->src_port) << 16;
++	if (mask == htonl(0xffff0000))
++		return val == ntohs(data->dst_port);
++	return false;
++}
++
++static int airoha_ppe_flow_mangle_ipv6(const struct flow_action_entry *act,
++				       const struct airoha_flow_data *data,
++				       u32 *nat66)
++{
++	unsigned int offset = act->mangle.offset;
++	const struct in6_addr *addr;
++	u32 flag;
++
++	if (act->mangle.mask || !IS_ALIGNED(offset, sizeof(__be32)) ||
++	    offset < offsetof(struct ipv6hdr, saddr) ||
++	    offset >= offsetofend(struct ipv6hdr, daddr))
++		return -EOPNOTSUPP;
++
++	if (offset < offsetof(struct ipv6hdr, daddr)) {
++		addr = &data->v6.src_addr;
++		offset -= offsetof(struct ipv6hdr, saddr);
++		flag = AIROHA_FOE_IPV6_SNPT;
++	} else {
++		addr = &data->v6.dst_addr;
++		offset -= offsetof(struct ipv6hdr, daddr);
++		flag = AIROHA_FOE_IPV6_DNPT;
++	}
++
++	/* The PPE reads the translated address from the reverse FOE entry. */
++	if (addr->s6_addr32[offset / sizeof(__be32)] != (__force __be32)act->mangle.val)
++		*nat66 |= flag;
++
++	return 0;
++}
++
+ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
+ 				    struct airoha_wdma_info *info)
+ {
+@@ -1024,13 +1074,190 @@ unlock:
+ 	return err;
+ }
+ 
++#define AIROHA_NAT66_RECLAIM BIT(15)
++
++static bool airoha_ppe_nat66_reserved(struct airoha_ppe *ppe, u32 hash)
++{
++	return ppe->nat66_slots && hash < airoha_ppe_get_total_sram_num_entries(ppe) &&
++	       ppe->nat66_slots[hash];
++}
++
++/* Park a pinned slot without changing its key. Its peer can still be
++ * fetching the addresses until both forwarding actions have stopped.
++ */
++static int airoha_ppe_nat66_park(struct airoha_ppe *ppe, u16 hash, bool release)
++{
++	struct airoha_foe_entry *hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
++
++	if (!hwe)
++		return -ETIMEDOUT;
++	if (!(hwe->ib1 & AIROHA_FOE_IB1_BIND_STATIC))
++		return 0;
++
++	hwe->ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
++	if (release)
++		hwe->ib1 &= ~AIROHA_FOE_IB1_BIND_STATIC;
++	else
++		hwe->ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE, AIROHA_FOE_STATE_UNBIND);
++	return airoha_ppe_foe_commit_sram_entry(ppe, hash);
++}
++
++static bool airoha_ppe_nat66_release(struct airoha_ppe *ppe, u16 first, u16 second)
++{
++	int err, peer_err;
++
++	/* Attempt both writes even on error. A timed-out write may have landed. */
++	err = airoha_ppe_nat66_park(ppe, first, false);
++	peer_err = airoha_ppe_nat66_park(ppe, second, false);
++	if (!err && !peer_err) {
++		err = airoha_ppe_nat66_park(ppe, first, true);
++		peer_err = airoha_ppe_nat66_park(ppe, second, true);
++	}
++	if (err || peer_err) {
++		ppe->nat66_slots[first] |= AIROHA_NAT66_RECLAIM;
++		ppe->nat66_slots[second] |= AIROHA_NAT66_RECLAIM;
++		return false;
++	}
++
++	ppe->nat66_slots[first] = 0;
++	ppe->nat66_slots[second] = 0;
++	return true;
++}
++
++static void airoha_ppe_nat66_reclaim_work(struct work_struct *work)
++{
++	struct airoha_ppe *ppe = container_of(to_delayed_work(work), struct airoha_ppe,
++					      nat66_reclaim);
++	u32 num = airoha_ppe_get_total_sram_num_entries(ppe);
++	bool retry = false;
++	u16 i;
++
++	for (i = 0; i < num; i++) {
++		u16 slot, peer;
++
++		if (!(READ_ONCE(ppe->nat66_slots[i]) & AIROHA_NAT66_RECLAIM))
++			continue;
++		spin_lock_bh(&ppe_lock);
++		slot = ppe->nat66_slots[i];
++		peer = (slot & ~AIROHA_NAT66_RECLAIM) - 1;
++		if ((slot & AIROHA_NAT66_RECLAIM) && i < peer &&
++		    !airoha_ppe_nat66_release(ppe, i, peer))
++			retry = true;
++		spin_unlock_bh(&ppe_lock);
++	}
++	if (retry)
++		schedule_delayed_work(&ppe->nat66_reclaim, HZ);
++}
++
++static void airoha_ppe_nat66_retire(struct airoha_ppe *ppe, u16 hash, u16 peer_hash)
++{
++	if (!airoha_ppe_nat66_release(ppe, hash, peer_hash)) {
++		dev_err_ratelimited(ppe->eth->dev, "retrying NAT66 SRAM cleanup\n");
++		schedule_delayed_work(&ppe->nat66_reclaim, HZ / 10);
++	}
++}
++
++static void airoha_ppe_nat66_unbind(struct airoha_ppe *ppe, struct airoha_flow_table_entry *e)
++{
++	struct airoha_flow_table_entry *peer = e->nat66_peer;
++
++	if (peer) {
++		if (e->hash != U16_MAX)
++			airoha_ppe_nat66_retire(ppe, e->hash, peer->hash);
++		peer->hash = U16_MAX;
++		peer->nat66_learned_hash = U16_MAX;
++	}
++	e->hash = U16_MAX;
++	e->nat66_learned_hash = U16_MAX;
++}
++
++static struct airoha_foe_entry *
++airoha_ppe_nat66_candidate(struct airoha_ppe *ppe, struct airoha_flow_table_entry *e)
++{
++	struct airoha_foe_entry *hwe = airoha_ppe_foe_get_entry_locked(ppe, e->nat66_learned_hash);
++
++	if (!hwe || (hwe->ib1 & AIROHA_FOE_IB1_BIND_STATIC) ||
++	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1) != AIROHA_FOE_STATE_UNBIND ||
++	    !airoha_ppe_foe_compare_entry(e, hwe))
++		return NULL;
++	return hwe;
++}
++
++static int airoha_ppe_nat66_publish(struct airoha_ppe *ppe, struct airoha_flow_table_entry *e)
++{
++	u16 peer_hash = e->nat66_peer->nat66_learned_hash;
++	struct airoha_foe_ipv6 *v6 = &e->data.ipv6;
++
++	v6->data &= ~AIROHA_FOE_IPV6_REV_IDX_HIGH;
++	v6->data |= FIELD_PREP(AIROHA_FOE_IPV6_REV_IDX_HIGH, peer_hash >> 12);
++	v6->l2.src_mac_hi &= ~AIROHA_FOE_IPV6_REV_IDX_LOW;
++	v6->l2.src_mac_hi |= FIELD_PREP(AIROHA_FOE_IPV6_REV_IDX_LOW, peer_hash & 0xfff);
++	e->data.ib1 |= AIROHA_FOE_IB1_BIND_STATIC;
++	return airoha_ppe_foe_commit_entry(ppe, &e->data, e->nat66_learned_hash, e->nat66_rx_wlan);
++}
++
++static void airoha_ppe_nat66_bind(struct airoha_ppe *ppe, struct airoha_flow_table_entry *e,
++				  u32 hash, bool rx_wlan)
++{
++	struct airoha_flow_table_entry *peer = e->nat66_peer;
++	struct airoha_foe_entry *hwe, *other_hwe;
++	int stats = airoha_ppe_get_num_stats_entries(ppe);
++	u16 other;
++
++	if (hash >= airoha_ppe_get_total_sram_num_entries(ppe) || e->hash != U16_MAX ||
++	    airoha_ppe_nat66_reserved(ppe, hash) ||
++	    (stats > 0 && hash % PPE_SRAM_NUM_ENTRIES >= PPE_SRAM_NUM_ENTRIES - stats))
++		return;
++	e->nat66_learned_hash = hash;
++	e->nat66_rx_wlan = rx_wlan;
++	if (!peer)
++		return;
++	other = peer->nat66_learned_hash;
++	if (other == U16_MAX || other == hash || airoha_ppe_nat66_reserved(ppe, other))
++		return;
++
++	/* A remembered hash can age out or be relearned. Pin and validate both
++	 * actual tuples before publishing either direction's reverse pointer.
++	 */
++	hwe = airoha_ppe_nat66_candidate(ppe, e);
++	other_hwe = airoha_ppe_nat66_candidate(ppe, peer);
++	if (!hwe || !other_hwe)
++		return;
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) == PPE_PKT_TYPE_IPV6_ROUTE_3T) {
++		e->data.ipv6.ports = hwe->ipv6.ports;
++		peer->data.ipv6.ports = other_hwe->ipv6.ports;
++	}
++	ppe->nat66_slots[hash] = other + 1;
++	ppe->nat66_slots[other] = hash + 1;
++	hwe->ib1 |= AIROHA_FOE_IB1_BIND_STATIC;
++	other_hwe->ib1 |= AIROHA_FOE_IB1_BIND_STATIC;
++	if (airoha_ppe_foe_commit_sram_entry(ppe, hash) ||
++	    airoha_ppe_foe_commit_sram_entry(ppe, other) ||
++	    airoha_ppe_nat66_publish(ppe, e) || airoha_ppe_nat66_publish(ppe, peer)) {
++		airoha_ppe_nat66_retire(ppe, hash, other);
++		e->nat66_learned_hash = U16_MAX;
++		peer->nat66_learned_hash = U16_MAX;
++		return;
++	}
++	e->hash = hash;
++	peer->hash = other;
++	memset(&e->stats, 0, sizeof(e->stats));
++	memset(&peer->stats, 0, sizeof(peer->stats));
++}
++
+ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 				       struct airoha_flow_table_entry *e)
+ {
+ 	lockdep_assert_held(&ppe_lock);
+ 
+ 	hlist_del_init(&e->list);
+-	if (e->hash != 0xffff) {
++	if (e->nat66_peer_cookie) {
++		airoha_ppe_nat66_unbind(ppe, e);
++		if (e->nat66_peer)
++			e->nat66_peer->nat66_peer = NULL;
++		e->nat66_peer = NULL;
++	}
++	if (e->hash != 0xffff && !airoha_ppe_nat66_reserved(ppe, e->hash)) {
+ 		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+ 					  AIROHA_FOE_STATE_INVALID);
+@@ -1179,6 +1406,8 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
++	if (airoha_ppe_nat66_reserved(ppe, hash))
++		goto unlock;
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (!hwe)
+ 		goto unlock;
+@@ -1206,6 +1435,12 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
++		if (e->nat66_peer_cookie) {
++			if (state == AIROHA_FOE_STATE_UNBIND)
++				airoha_ppe_nat66_bind(ppe, e, hash, rx_wlan);
++			goto unlock;
++		}
++
+ 		/* Keep learned auxiliary data on untranslated 3-tuple routes. */
+ 		if (type == PPE_PKT_TYPE_IPV4_ROUTE)
+ 			e->data.ipv4.new_tuple.ports = hwe->ipv4.new_tuple.ports;
+@@ -1257,12 +1492,26 @@ static int airoha_ppe_foe_flow_commit_entry(struct airoha_ppe *ppe,
+ 
+ 	if (type == PPE_PKT_TYPE_BRIDGE)
+ 		return airoha_ppe_foe_l2_flow_commit_entry(ppe, e);
++	if (e->nat66_peer_cookie && !ppe->nat66_slots)
++		return -EOPNOTSUPP;
+ 
+ 	hash = airoha_ppe_foe_get_entry_hash(ppe, &e->data);
+ 	e->type = FLOW_TYPE_L4;
+ 	e->hash = 0xffff;
+ 
+ 	spin_lock_bh(&ppe_lock);
++	if (e->nat66_peer_cookie) {
++		struct airoha_flow_table_entry *peer;
++
++		lockdep_assert_held(&flow_offload_mutex);
++		e->nat66_learned_hash = U16_MAX;
++		peer = rhashtable_lookup_fast(&ppe->eth->flow_table, &e->nat66_peer_cookie,
++					      airoha_flow_table_params);
++		if (peer && peer->nat66_peer_cookie == e->cookie) {
++			e->nat66_peer = peer;
++			peer->nat66_peer = e;
++		}
++	}
+ 	hlist_add_head(&e->list, &ppe->foe_flow[hash]);
+ 	spin_unlock_bh(&ppe_lock);
+ 
+@@ -1303,6 +1552,11 @@ airoha_ppe_foe_flow_l2_entry_update(struct airoha_ppe *ppe,
+ 		u32 ib1, state;
+ 		int idle;
+ 
++		if (airoha_ppe_nat66_reserved(ppe, iter->hash)) {
++			iter->hash = U16_MAX;
++			airoha_ppe_foe_remove_flow(ppe, iter);
++			continue;
++		}
+ 		hwe = airoha_ppe_foe_get_entry_locked(ppe, iter->hash);
+ 		if (!hwe)
+ 			continue;
+@@ -1328,31 +1582,44 @@ airoha_ppe_foe_flow_l2_entry_update(struct airoha_ppe *ppe,
+ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
+ 					     struct airoha_flow_table_entry *e)
+ {
+-	struct airoha_foe_entry *hwe_p, hwe = {};
++	struct airoha_foe_entry *hwe_p, hwe;
++	bool matches;
+ 
+-	spin_lock_bh(&ppe_lock);
++	lockdep_assert_held(&ppe_lock);
+ 
+ 	if (e->type == FLOW_TYPE_L2) {
+ 		airoha_ppe_foe_flow_l2_entry_update(ppe, e);
+-		goto unlock;
++		return;
+ 	}
+ 
+ 	if (e->hash == 0xffff)
+-		goto unlock;
++		return;
++	if (!e->nat66_peer_cookie && airoha_ppe_nat66_reserved(ppe, e->hash)) {
++		e->hash = U16_MAX;
++		return;
++	}
+ 
+ 	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
+ 	if (!hwe_p)
+-		goto unlock;
++		return;
+ 
+-	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
+-	if (!airoha_ppe_foe_compare_entry(e, &hwe)) {
+-		e->hash = 0xffff;
+-		goto unlock;
++	memcpy(&hwe, hwe_p, sizeof(hwe));
++	matches = airoha_ppe_foe_compare_entry(e, &hwe);
++	if (e->nat66_peer_cookie) {
++		if (!matches || !(hwe.ib1 & AIROHA_FOE_IB1_BIND_STATIC) ||
++		    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) != AIROHA_FOE_STATE_BIND) {
++			airoha_ppe_nat66_unbind(ppe, e);
++			return;
++		}
++		/* Retain the action template for a later rebind. */
++		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_TIMESTAMP;
++		e->data.ib1 |= hwe.ib1 & AIROHA_FOE_IB1_BIND_TIMESTAMP;
++		return;
+ 	}
+-
+-	e->data.ib1 = hwe.ib1;
+-unlock:
+-	spin_unlock_bh(&ppe_lock);
++	if (matches)
++		e->data.ib1 = hwe.ib1;
++	else
++		e->hash = 0xffff;
+ }
+ 
+ static int airoha_ppe_entry_idle_time(struct airoha_ppe *ppe,
+@@ -1382,20 +1649,34 @@ static bool airoha_ppe_grev0_ipv4_peer(__be32 src, __be32 dst)
+ 	return false;
+ }
+ 
+-static bool airoha_ppe_3t_match(const struct flow_rule *rule, u16 addr_type,
+-				const struct flow_match_basic *basic)
++static bool airoha_ppe_route_match(const struct flow_rule *rule, u16 addr_type,
++				   const struct flow_match_basic *basic, bool match_ports)
+ {
+-	const u64 supported_keys = BIT_ULL(FLOW_DISSECTOR_KEY_META) |
+-				   BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
+-				   BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) |
+-				   BIT_ULL(addr_type) |
+-				   BIT_ULL(FLOW_DISSECTOR_KEY_IP) |
+-				   BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) |
+-				   BIT_ULL(FLOW_DISSECTOR_KEY_CVLAN);
++	u64 supported_keys = BIT_ULL(FLOW_DISSECTOR_KEY_META) |
++			     BIT_ULL(FLOW_DISSECTOR_KEY_CONTROL) |
++			     BIT_ULL(FLOW_DISSECTOR_KEY_BASIC) | BIT_ULL(addr_type) |
++			     BIT_ULL(FLOW_DISSECTOR_KEY_IP) |
++			     BIT_ULL(FLOW_DISSECTOR_KEY_VLAN) |
++			     BIT_ULL(FLOW_DISSECTOR_KEY_CVLAN);
+ 	bool ipv6 = addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS;
+ 	struct flow_match_ipv6_addrs addrs;
+ 
+-	/* A 3-tuple cannot distinguish ports, an ESP SPI or a GRE key. */
++	if (match_ports) {
++		struct flow_match_ports ports;
++
++		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++			return false;
++		flow_rule_match_ports(rule, &ports);
++		if (ports.mask->src != htons(0xffff) || ports.mask->dst != htons(0xffff))
++			return false;
++
++		supported_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_PORTS);
++		if (basic->key->ip_proto == IPPROTO_TCP)
++			supported_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_TCP);
++		else if (basic->key->ip_proto != IPPROTO_UDP)
++			return false;
++	}
++
+ 	if (rule->match.dissector->used_keys & ~supported_keys ||
+ 	    !flow_rule_match_key(rule, addr_type) ||
+ 	    basic->key->n_proto != htons(ipv6 ? ETH_P_IPV6 : ETH_P_IP) ||
+@@ -1431,6 +1712,8 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	struct airoha_foe_entry hwe;
+ 	int err, i, offload_type;
+ 	u16 addr_type = 0;
++	bool ipv6_mangle = false;
++	u32 nat66 = 0;
+ 	bool route_3t;
+ 
+ 	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+@@ -1493,8 +1776,6 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 
+ 	route_3t = offload_type == PPE_PKT_TYPE_IPV4_ROUTE ||
+ 		   offload_type == PPE_PKT_TYPE_IPV6_ROUTE_3T;
+-	if (route_3t && (!f->from_flowtable || !airoha_ppe_3t_match(rule, addr_type, &basic)))
+-		return -EOPNOTSUPP;
+ 
+ 	flow_action_for_each(i, act, &rule->action) {
+ 		switch (act->id) {
+@@ -1504,6 +1785,8 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 
+ 			if (act->mangle.htype == FLOW_ACT_MANGLE_HDR_TYPE_ETH)
+ 				airoha_ppe_flow_mangle_eth(act, &data.eth);
++			else if (addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS)
++				ipv6_mangle = true;
+ 			break;
+ 		case FLOW_ACTION_REDIRECT:
+ 			odev = act->dev;
+@@ -1541,6 +1824,13 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	    !is_valid_ether_addr(data.eth.h_dest))
+ 		return -EINVAL;
+ 
++	if ((route_3t || ipv6_mangle) &&
++	    (!f->from_flowtable || !airoha_ppe_route_match(rule, addr_type, &basic, !route_3t)))
++		return -EOPNOTSUPP;
++	if (ipv6_mangle && (!airoha_ppe_has_nat66(eth) || !f->flowtable_peer_cookie ||
++			    (route_3t && l4proto != IPPROTO_GRE && l4proto != IPPROTO_ESP)))
++		return -EOPNOTSUPP;
++
+ 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
+ 					   &data, l4proto, dsfield,
+ 					   &egress_dev);
+@@ -1591,15 +1881,29 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 		if (offload_type == PPE_PKT_TYPE_BRIDGE)
+ 			return -EOPNOTSUPP;
+ 
+-		if (route_3t && act->mangle.htype != FLOW_ACT_MANGLE_HDR_TYPE_ETH)
++		if (route_3t && act->mangle.htype != FLOW_ACT_MANGLE_HDR_TYPE_ETH &&
++		    act->mangle.htype != FLOW_ACT_MANGLE_HDR_TYPE_IP6)
+ 			return -EOPNOTSUPP;
+ 
+ 		switch (act->mangle.htype) {
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
+-			err = airoha_ppe_flow_mangle_ports(act, &data);
++			/* Netfilter emits a port mangle even for address-only NAT. */
++			if (ipv6_mangle) {
++				if (!airoha_ppe_flow_preserves_ports(act, &data, l4proto))
++					return -EOPNOTSUPP;
++			} else {
++				err = airoha_ppe_flow_mangle_ports(act, &data);
++			}
++			break;
++		case FLOW_ACT_MANGLE_HDR_TYPE_IP6:
++			if (!ipv6_mangle)
++				return -EOPNOTSUPP;
++			err = airoha_ppe_flow_mangle_ipv6(act, &data, &nat66);
+ 			break;
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++			if (ipv6_mangle)
++				return -EOPNOTSUPP;
+ 			err = airoha_ppe_flow_mangle_ipv4(act, &data);
+ 			break;
+ 		case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
+@@ -1625,6 +1929,10 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 
+ 	INIT_LIST_HEAD(&e->gc_node);
+ 	e->cookie = f->cookie;
++	if (nat66) {
++		e->nat66_peer_cookie = f->flowtable_peer_cookie;
++		hwe.ipv6.data |= nat66;
++	}
+ 	e->egress_dev = egress_dev;
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 
+@@ -1718,18 +2026,24 @@ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
+ 	if (!e)
+ 		return -ENOENT;
+ 
++	spin_lock_bh(&ppe_lock);
+ 	idle = airoha_ppe_entry_idle_time(eth->ppe, e);
++	if (e->nat66_peer_cookie && e->hash == U16_MAX)
++		goto unlock;
+ 	f->stats.lastused = jiffies - idle * HZ;
+ 
+ 	if (e->hash != 0xffff) {
+ 		struct airoha_foe_stats64 stats = {};
+ 
+ 		airoha_ppe_foe_entry_get_stats(eth->ppe, e->hash, &stats);
++		if (e->nat66_peer_cookie && stats.packets != e->stats.packets)
++			f->stats.lastused = jiffies;
+ 		f->stats.pkts += (stats.packets - e->stats.packets);
+ 		f->stats.bytes += (stats.bytes - e->stats.bytes);
+ 		e->stats = stats;
+ 	}
+-
++unlock:
++	spin_unlock_bh(&ppe_lock);
+ 	return 0;
+ }
+ 
+@@ -2007,6 +2321,15 @@ int airoha_ppe_init(struct airoha_eth *eth)
+ 	if (!ppe->foe_check_time)
+ 		return -ENOMEM;
+ 
++	if (airoha_ppe_has_nat66(eth)) {
++		u32 slots = airoha_ppe_get_total_sram_num_entries(ppe);
++
++		ppe->nat66_slots = devm_kcalloc(eth->dev, slots, sizeof(*ppe->nat66_slots),
++						GFP_KERNEL);
++		if (ppe->nat66_slots)
++			INIT_DELAYED_WORK(&ppe->nat66_reclaim, airoha_ppe_nat66_reclaim_work);
++	}
++
+ 	err = airoha_ppe_flush_sram_entries(ppe);
+ 	if (err)
+ 		return err;
+@@ -2038,6 +2361,8 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
+ 	struct airoha_npu *npu;
+ 
+ 	mutex_lock(&flow_offload_mutex);
++	if (eth->ppe->nat66_slots)
++		disable_delayed_work_sync(&eth->ppe->nat66_reclaim);
+ 
+ 	npu = rcu_replace_pointer(eth->npu, NULL,
+ 				  lockdep_is_held(&flow_offload_mutex));
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+index d09487c..e22adf0 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -117,6 +117,18 @@ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
+ 		else if (type == PPE_PKT_TYPE_IPV6_ROUTE_3T)
+ 			seq_printf(m, " proto=%u", hwe->ipv6.protocol);
+ 
++		if (airoha_ppe_has_nat66(ppe->eth) &&
++		    (type == PPE_PKT_TYPE_IPV6_ROUTE_3T || type == PPE_PKT_TYPE_IPV6_ROUTE_5T) &&
++		    state == AIROHA_FOE_STATE_BIND &&
++		    (hwe->ipv6.data & (AIROHA_FOE_IPV6_SNPT | AIROHA_FOE_IPV6_DNPT))) {
++			u32 peer = FIELD_GET(AIROHA_FOE_IPV6_REV_IDX_HIGH, hwe->ipv6.data) << 12 |
++				   FIELD_GET(AIROHA_FOE_IPV6_REV_IDX_LOW, hwe->ipv6.l2.src_mac_hi);
++
++			seq_printf(m, "%s%s peer=%05x",
++				   hwe->ipv6.data & AIROHA_FOE_IPV6_SNPT ? " snat66" : "",
++				   hwe->ipv6.data & AIROHA_FOE_IPV6_DNPT ? " dnat66" : "", peer);
++		}
++
+ 		if (src_addr && dest_addr) {
+ 			seq_puts(m, " orig=");
+ 			airoha_debugfs_ppe_print_tuple(m, src_addr, dest_addr,
+diff --git a/drivers/net/ethernet/airoha/airoha_regs.h b/drivers/net/ethernet/airoha/airoha_regs.h
+index f0915b8..c20ada3 100644
+--- a/drivers/net/ethernet/airoha/airoha_regs.h
++++ b/drivers/net/ethernet/airoha/airoha_regs.h
+@@ -257,6 +257,7 @@
+ 
+ #define REG_PPE_GLO_CFG(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x200)
+ #define PPE_GLO_CFG_BUSY_MASK			BIT(31)
++#define PPE_GLO_CFG_NPTV6_PREFIX_MODE		BIT(17)
+ #define PPE_GLO_CFG_FLOW_DROP_UPDATE_MASK	BIT(9)
+ #define PPE_GLO_CFG_PSE_HASH_OFS_MASK		BIT(6)
+ #define PPE_GLO_CFG_PPE_BSWAP_MASK		BIT(5)
