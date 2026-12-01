@@ -1,0 +1,235 @@
+Subject: [PATCH] selftests: netfilter: exercise routed ESP flowtable forwarding
+
+Exercise bidirectional ESP forwarding, rekeying, address translation and
+XFRM policy changes in network namespaces. Check delivery at both peers
+and count packets that reach the regular forwarding hook.
+
+---
+ tools/testing/selftests/net/netfilter/Makefile     |   1 +
+ tools/testing/selftests/net/netfilter/config       |   1 +
+ .../selftests/net/netfilter/nft_flowtable_esp.sh   | 193 +++++++++++++++++++++
+ 3 files changed, 195 insertions(+)
+
+diff --git a/tools/testing/selftests/net/netfilter/Makefile b/tools/testing/selftests/net/netfilter/Makefile
+index ee2d1a5..2245510 100644
+--- a/tools/testing/selftests/net/netfilter/Makefile
++++ b/tools/testing/selftests/net/netfilter/Makefile
+@@ -27,6 +27,7 @@ TEST_PROGS := \
+ 	nft_conntrack_helper.sh \
+ 	nft_fib.sh \
+ 	nft_flowtable.sh \
++	nft_flowtable_esp.sh \
+ 	nft_interface_stress.sh \
+ 	nft_meta.sh \
+ 	nft_nat.sh \
+diff --git a/tools/testing/selftests/net/netfilter/config b/tools/testing/selftests/net/netfilter/config
+index 12ce61f..e516ed0 100644
+--- a/tools/testing/selftests/net/netfilter/config
++++ b/tools/testing/selftests/net/netfilter/config
+@@ -63,6 +63,7 @@ CONFIG_NF_CONNTRACK_ZONES=y
+ CONFIG_NF_CT_NETLINK=m
+ CONFIG_NF_CT_PROTO_SCTP=y
+ CONFIG_NF_FLOW_TABLE=m
++CONFIG_NF_FLOW_TABLE_ESP=y
+ CONFIG_NF_FLOW_TABLE_INET=m
+ CONFIG_NF_LOG_IPV4=m
+ CONFIG_NF_LOG_IPV6=m
+diff --git a/tools/testing/selftests/net/netfilter/nft_flowtable_esp.sh b/tools/testing/selftests/net/netfilter/nft_flowtable_esp.sh
+new file mode 100755
+index 0000000..1e179a2
+--- /dev/null
++++ b/tools/testing/selftests/net/netfilter/nft_flowtable_esp.sh
+@@ -0,0 +1,193 @@
++#!/bin/bash
++# SPDX-License-Identifier: GPL-2.0
++#
++# Forward ESP between two hosts. Count at the endpoints to distinguish
++# successful flowtable forwarding from packets lost before the forward hook.
++
++source lib.sh
++checktool "nft --version" "test without nft"
++checktool "socat -V" "test without socat"
++
++kernel_config()
++{
++	if [ -r /proc/config.gz ]; then
++		zcat /proc/config.gz
++	else
++		cat "/boot/config-$(uname -r)"
++	fi
++}
++
++if config=$(kernel_config 2>/dev/null) &&
++   ! grep -qx 'CONFIG_NF_FLOW_TABLE_ESP=y' <<< "$config"; then
++	echo "SKIP: CONFIG_NF_FLOW_TABLE_ESP is disabled"
++	exit "$ksft_skip"
++fi
++
++setup_ns ns1 nsr ns2 || exit "$ksft_skip"
++trap cleanup_all_ns EXIT
++set -e
++
++for ns in "$ns1" "$nsr" "$ns2"; do
++	ip netns exec "$ns" sysctl -wq net.ipv6.conf.default.accept_dad=0
++done
++
++for n in 1 2; do
++	host=ns$n
++	ip link add "veth$n" netns "$nsr" type veth peer name eth0 netns "${!host}"
++	ip -n "$nsr" link set "veth$n" up
++	ip -n "${!host}" link set eth0 up
++	ip -n "$nsr" addr add "10.0.$n.1/24" dev "veth$n"
++	ip -n "$nsr" addr add "2001:db8:$n::1/64" dev "veth$n" nodad
++	ip -n "${!host}" addr add "10.0.$n.2/24" dev eth0
++	ip -n "${!host}" addr add "2001:db8:$n::2/64" dev eth0 nodad
++	ip -n "${!host}" route add default via "10.0.$n.1"
++	ip -n "${!host}" -6 route add default via "2001:db8:$n::1"
++done
++ip netns exec "$nsr" sysctl -wq net.ipv4.ip_forward=1
++ip netns exec "$nsr" sysctl -wq net.ipv6.conf.all.forwarding=1
++
++ip netns exec "$nsr" nft -f - <<'RULES'
++table inet filter {
++	flowtable f { hook ingress priority 0; devices = { veth1, veth2 }; }
++	counter slow {}
++	chain forward {
++		type filter hook forward priority 0; policy accept;
++		meta l4proto esp counter name slow flow add @f
++	}
++}
++RULES
++
++setup_receiver()
++{
++	local ns=$1 af=$2 src=$3 dst=$4 spi=$5
++
++	ip netns exec "$ns" nft -f - <<RULES
++table inet filter
++delete table inet filter
++table inet filter {
++	counter seen {}
++	chain input {
++		type filter hook input priority 0; policy accept;
++		$af saddr $src $af daddr $dst esp spi { $spi } \
++			@th,32,64 0x00000001aabbccdd counter name seen
++		meta l4proto esp drop
++	}
++}
++RULES
++}
++
++send_esp()
++{
++	local ns=$1 dst=$2 spi=$3
++	local addr="IP4-SENDTO:$dst:50"
++
++	[[ $dst == *:* ]] && addr="IP6-SENDTO:[$dst]:50"
++	printf '%b' "$spi\x00\x00\x00\x01\xaa\xbb\xcc\xdd" |
++		ip netns exec "$ns" socat -u - "$addr,shut-none"
++}
++
++counter()
++{
++	ip netns exec "$1" nft list counter inet filter "$2" |
++		awk '/packets/ {print $2}'
++}
++
++expect_counter()
++{
++	local ns=$1 name=$2 expected=$3 why=$4
++	local packets
++
++	if ! busywait 2000 until_counter_is "== $expected" counter "$ns" "$name" >/dev/null; then
++		packets=$(counter "$ns" "$name")
++		echo "FAIL: $why ($name saw $packets packets, expected $expected)" >&2
++		exit 1
++	fi
++}
++
++policy_used()
++{
++	ip -s -n "$nsr" xfrm policy get dir fwd src "$1" dst "$2" proto esp |
++		grep -Eq 'use [0-9]{4}-'
++}
++
++test_family()
++{
++	local af=$1 src=$2 dst=$3 xsrc=${4:-$2} xdst=${5:-$3}
++	local out='\x11\x22\x33\x44' in='\x44\x33\x22\x11'
++	local slow i desc
++
++	case "$af" in
++	ip)	desc="IPv4 ESP";;
++	ip6)	desc="IPv6 ESP";;
++	esac
++
++	if [[ $src != "$xsrc" ]]; then
++		desc+=" NAT"
++		ip netns exec "$nsr" nft -f - <<RULES
++table $af nat {
++	chain pre {
++		type nat hook prerouting priority dstnat;
++		$af daddr $xdst meta l4proto esp dnat to $dst
++	}
++	chain post {
++		type nat hook postrouting priority srcnat;
++		$af saddr $src meta l4proto esp snat to $xsrc
++	}
++}
++RULES
++	fi
++	setup_receiver "$ns1" "$af" "$xdst" "$src" "0x44332211, 0x44332222"
++	setup_receiver "$ns2" "$af" "$xsrc" "$dst" "0x11223344, 0x11223355"
++	ip netns exec "$nsr" nft reset counter inet filter slow >/dev/null
++
++	send_esp "$ns1" "$xdst" "$out"
++	send_esp "$ns1" "$xdst" "$out"
++	expect_counter "$ns2" seen 2 "$desc one-way delivery"
++	expect_counter "$nsr" slow 2 "$desc without a reply"
++	send_esp "$ns2" "$xsrc" "$in"
++	send_esp "$ns1" "$xdst" "$out"
++	slow=$(counter "$nsr" slow)
++	# Generic ESP conntrack groups all SAs between the same endpoints.
++	out='\x11\x22\x33\x55'
++	in='\x44\x33\x22\x22'
++	for i in {1..3}; do
++		send_esp "$ns1" "$xdst" "$out"
++		send_esp "$ns2" "$xsrc" "$in"
++	done
++	expect_counter "$ns1" seen 4 "$desc reverse delivery"
++	expect_counter "$ns2" seen 6 "$desc forward delivery"
++	if [[ $af == ip && $src != "$xsrc" ]]; then
++		expect_counter "$nsr" slow 10 "$desc software forwarding"
++	else
++		expect_counter "$nsr" slow "$slow" "$desc flowtable forwarding"
++	fi
++
++	if [[ $src == "$xsrc" ]]; then
++		ip -n "$nsr" xfrm policy add dir fwd src "$src" dst "$dst" proto esp action block
++		send_esp "$ns1" "$dst" "$out"
++		if ! busywait 2000 policy_used "$src" "$dst"; then
++			echo "FAIL: $desc did not reach the XFRM forward policy" >&2
++			ip -s -n "$nsr" xfrm policy get dir fwd src "$src" dst "$dst" proto esp >&2
++			exit 1
++		fi
++		expect_counter "$ns2" seen 6 "$desc XFRM forward policy"
++		ip -n "$nsr" xfrm policy delete dir fwd src "$src" dst "$dst" proto esp
++	fi
++	echo "PASS: $desc"
++}
++
++test_family ip 10.0.1.2 10.0.2.2
++test_family ip6 2001:db8:1::2 2001:db8:2::2
++test_family ip 10.0.1.2 10.0.2.2 192.0.2.1 198.51.100.1
++ip netns exec "$nsr" sysctl -wq net.netfilter.nf_conntrack_generic_timeout=3
++test_family ip6 2001:db8:1::2 2001:db8:2::2 2001:db8:3::2 2001:db8:4::2
++
++# Idle expiry must restore the generic conntrack timeout. The next pair
++# of one-way packets must establish a new connection and traverse forward.
++sleep 5
++slow=$(counter "$nsr" slow)
++send_esp "$ns1" 2001:db8:4::2 '\x11\x22\x33\x44'
++send_esp "$ns1" 2001:db8:4::2 '\x11\x22\x33\x44'
++expect_counter "$ns2" seen 8 "IPv6 ESP after timeout"
++expect_counter "$nsr" slow "$((slow + 2))" "IPv6 ESP generic timeout"
++echo "PASS: ESP honors generic conntrack timeout"

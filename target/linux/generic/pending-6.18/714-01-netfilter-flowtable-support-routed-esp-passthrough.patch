@@ -1,0 +1,405 @@
+Subject: [PATCH] netfilter: flowtable: support routed ESP passthrough
+
+An IPsec transit router can forward ESP without examining the protected
+payload. Generic conntrack identifies both endpoints by IP address and
+protocol, so every SPI between the two peers shares the same connection.
+Let a flow-add rule enroll this peer-wide connection after observing both
+directions. Make the feature selectable at build time and document the
+scope of the forwarding decision, including rekeying.
+
+Validate that the skb actually carries ESP before deriving a route from
+its conntrack. A related ICMP error can carry the same conntrack with an
+entirely different route. Require unicast routes in both directions and
+check forwarding and output XFRM policy on every lookup, including from
+XDP. Keep this path in software so a newly installed policy is
+effective on the next lookup.
+
+Allow IPv6 source and destination address translation, skipping port
+rewrites so the ESP header is preserved. Honor the generic conntrack
+timeout, including attached timeout policies, when retiring the flow.
+
+This change and its validation were developed with OpenAI Codex.
+
+---
+ Documentation/networking/nf_flowtable.rst | 21 +++++++++++++++++-
+ include/net/netfilter/nf_flow_table.h     | 16 +++++++++++++
+ net/netfilter/Kconfig                     |  9 ++++++++
+ net/netfilter/nf_flow_table_core.c        | 37 ++++++++++++++++++++++++++++---
+ net/netfilter/nf_flow_table_ip.c          | 25 +++++++++++++++++++--
+ net/netfilter/nf_flow_table_path.c        | 17 ++++++++++++++
+ net/netfilter/nft_flow_offload.c          | 35 +++++++++++++++++++++++++++++
+ 7 files changed, 154 insertions(+), 6 deletions(-)
+
+diff --git a/Documentation/networking/nf_flowtable.rst b/Documentation/networking/nf_flowtable.rst
+index 800f5e2..d075035 100644
+--- a/Documentation/networking/nf_flowtable.rst
++++ b/Documentation/networking/nf_flowtable.rst
+@@ -7,7 +7,8 @@ Netfilter's flowtable infrastructure
+ This documentation describes the Netfilter flowtable infrastructure which allows
+ you to define a fastpath through the flowtable datapath. This infrastructure
+ also provides hardware offload support. The flowtable supports for the layer 3
+-IPv4 and IPv6 and the layer 4 TCP and UDP protocols.
++IPv4 and IPv6 and the layer 4 TCP and UDP protocols. With
++CONFIG_NF_FLOW_TABLE_ESP, routed flowtables also support ESP passthrough.
+ 
+ Overview
+ --------
+@@ -81,6 +82,24 @@ TCP RST and FIN packets are also passed up to the classic IP forwarding path to
+ release the flow gracefully. Packets that exceed the MTU are also passed up to
+ the classic forwarding path to report packet-too-big ICMP errors to the sender.
+ 
++ESP passthrough
++---------------
++
++A router between two IPsec peers can add forwarded ESP to a software flowtable
++after conntrack has seen packets in both directions. For example, a forward
++chain can use ``meta l4proto esp flow add @f`` when every ESP security
++association between the selected peers has the same forwarding policy. ESP
++conntrack identifies the peer addresses and protocol. A flowtable hit therefore
++covers all security parameter indices (SPIs) for that peer pair, including new
++SPIs after rekeying. A rule which selects a particular SPI cannot restrict
++subsequent flowtable hits to that SPI.
++
++The fast path preserves the ESP header and payload and supports translation of
++the outer IPv6 addresses. IPv4 NAT, fragmented packets, IPv4 options and IPv6
++extension headers use regular forwarding. Local IPsec processing also uses the
++regular stack. The fast path defers to XFRM whenever the network namespace has
++forwarding or output policies, or a blocking default for either direction.
++
+ Example configuration
+ ---------------------
+ 
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index abfeccd..1625224 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -12,6 +12,7 @@
+ #include <net/dst.h>
+ #include <linux/if_pppox.h>
+ #include <linux/ppp_defs.h>
++#include <linux/xfrm.h>
+ 
+ struct nf_flowtable;
+ struct nf_flow_rule;
+@@ -297,6 +298,21 @@ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
+ void flow_offload_refresh(struct nf_flowtable *flow_table,
+ 			  struct flow_offload *flow, bool force);
+ 
++/* A peer-wide ESP entry cannot represent per-packet XFRM selectors. */
++static inline bool nf_flow_esp_xfrm_ok(const struct net *net)
++{
++#ifdef CONFIG_XFRM
++	return !READ_ONCE(net->xfrm.policy_count[XFRM_POLICY_FWD]) &&
++	       !READ_ONCE(net->xfrm.policy_count[XFRM_POLICY_OUT]) &&
++	       READ_ONCE(net->xfrm.policy_default[XFRM_POLICY_FWD]) ==
++	       XFRM_USERPOLICY_ACCEPT &&
++	       READ_ONCE(net->xfrm.policy_default[XFRM_POLICY_OUT]) ==
++	       XFRM_USERPOLICY_ACCEPT;
++#else
++	return true;
++#endif
++}
++
+ struct flow_offload_tuple_rhash *flow_offload_lookup(struct nf_flowtable *flow_table,
+ 						     struct flow_offload_tuple *tuple);
+ void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
+diff --git a/net/netfilter/Kconfig b/net/netfilter/Kconfig
+index 6cdc994..8d1b8c3 100644
+--- a/net/netfilter/Kconfig
++++ b/net/netfilter/Kconfig
+@@ -732,6 +732,15 @@ config NF_FLOW_TABLE
+ 
+ 	  To compile it as a module, choose M here.
+ 
++config NF_FLOW_TABLE_ESP
++	bool "ESP passthrough in routed flow tables"
++	depends on NF_FLOW_TABLE
++	help
++	  Allow a flow-add rule to accelerate forwarded IPv4 or IPv6 ESP.
++	  All security parameter indices (SPIs) between a pair of addresses
++	  share a conntrack entry. Enable this option only when the
++	  forwarding policy for offloaded peers applies to all their SPIs.
++
+ config NF_FLOW_TABLE_PROCFS
+ 	bool "Supply flow table statistics in procfs"
+ 	depends on NF_FLOW_TABLE
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+index 20596f1..bf31b55 100644
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -14,6 +14,7 @@
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_l4proto.h>
+ #include <net/netfilter/nf_conntrack_tuple.h>
++#include <net/netfilter/nf_conntrack_timeout.h>
+ 
+ static DEFINE_MUTEX(flowtable_lock);
+ static LIST_HEAD(flowtables);
+@@ -194,6 +195,21 @@ static void flow_offload_fixup_tcp(struct nf_conn *ct, u8 tcp_state)
+ 	spin_unlock_bh(&ct->lock);
+ }
+ 
++static unsigned int nf_flow_esp_ct_timeout(const struct nf_conn *ct)
++{
++	const unsigned int *timeouts;
++	unsigned int timeout;
++
++	rcu_read_lock();
++	timeouts = nf_ct_timeout_lookup(ct);
++	if (!timeouts)
++		timeouts = &nf_generic_pernet(nf_ct_net(ct))->timeout;
++	timeout = READ_ONCE(*timeouts);
++	rcu_read_unlock();
++
++	return timeout;
++}
++
+ static void flow_offload_fixup_ct(struct flow_offload *flow)
+ {
+ 	struct nf_conn *ct = flow->ct;
+@@ -233,6 +249,10 @@ static void flow_offload_fixup_ct(struct flow_offload *flow)
+ 		timeout = READ_ONCE(tn->timeouts[state]);
+ 		expired = nf_flow_has_expired(flow);
+ 		offload_timeout = READ_ONCE(tn->offload_timeout);
++	} else if (IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && l4num == IPPROTO_ESP) {
++		timeout = nf_flow_esp_ct_timeout(ct);
++		expired = nf_flow_has_expired(flow);
++		offload_timeout = min_t(u32, NF_FLOW_TIMEOUT, timeout);
+ 	} else {
+ 		return;
+ 	}
+@@ -323,6 +343,8 @@ unsigned long flow_offload_get_timeout(struct flow_offload *flow)
+ 		struct nf_udp_net *tn = nf_udp_pernet(net);
+ 
+ 		timeout = tn->offload_timeout;
++	} else if (IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && l4num == IPPROTO_ESP) {
++		timeout = min_t(u32, NF_FLOW_TIMEOUT, nf_flow_esp_ct_timeout(flow->ct));
+ 	}
+ 
+ 	return timeout;
+@@ -353,7 +375,8 @@ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
+ 
+ 	nf_ct_refresh(flow->ct, NF_CT_DAY);
+ 
+-	if (nf_flowtable_hw_offload(flow_table)) {
++	if (nf_flowtable_hw_offload(flow_table) &&
++	    !(IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && nf_ct_protonum(flow->ct) == IPPROTO_ESP)) {
+ 		__set_bit(NF_FLOW_HW, &flow->flags);
+ 		nf_flow_offload_add(flow_table, flow);
+ 	}
+@@ -373,7 +396,7 @@ void flow_offload_refresh(struct nf_flowtable *flow_table,
+ 	else
+ 		return;
+ 
+-	if (likely(!nf_flowtable_hw_offload(flow_table)) ||
++	if (likely(!test_bit(NF_FLOW_HW, &flow->flags)) ||
+ 	    test_bit(NF_FLOW_CLOSING, &flow->flags))
+ 		return;
+ 
+@@ -401,6 +424,12 @@ void flow_offload_teardown(struct flow_offload *flow)
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_teardown);
+ 
++static bool nf_flow_xfrm_blocked(const struct flow_offload *flow)
++{
++	return IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && nf_ct_protonum(flow->ct) == IPPROTO_ESP &&
++	       !nf_flow_esp_xfrm_ok(nf_ct_net(flow->ct));
++}
++
+ struct flow_offload_tuple_rhash *
+ flow_offload_lookup(struct nf_flowtable *flow_table,
+ 		    struct flow_offload_tuple *tuple)
+@@ -419,7 +448,7 @@ flow_offload_lookup(struct nf_flowtable *flow_table,
+ 	if (test_bit(NF_FLOW_TEARDOWN, &flow->flags))
+ 		return NULL;
+ 
+-	if (unlikely(nf_ct_is_dying(flow->ct)))
++	if (unlikely(nf_ct_is_dying(flow->ct)) || nf_flow_xfrm_blocked(flow))
+ 		return NULL;
+ 
+ 	return tuplehash;
+@@ -541,6 +570,7 @@ static void nf_flow_table_extend_ct_timeout(struct nf_conn *ct)
+ 
+ 		switch (l4proto) {
+ 		case IPPROTO_UDP:
++		case IPPROTO_ESP:
+ 			new_timeout = NF_CT_DAY;
+ 			break;
+ 		case IPPROTO_TCP:
+@@ -615,6 +645,7 @@ static void nf_flow_offload_gc_step(struct nf_flowtable *flow_table,
+ 
+ 	if (nf_flow_has_expired(flow) ||
+ 	    nf_ct_is_dying(flow->ct) ||
++	    nf_flow_xfrm_blocked(flow) ||
+ 	    !nf_flow_dst_valid(flow_table, flow, FLOW_OFFLOAD_DIR_ORIGINAL) ||
+ 	    !nf_flow_dst_valid(flow_table, flow, FLOW_OFFLOAD_DIR_REPLY) ||
+ 	    nf_flow_custom_gc(flow_table, flow)) {
+diff --git a/net/netfilter/nf_flow_table_ip.c b/net/netfilter/nf_flow_table_ip.c
+index 3d0deb6..b2fbbfe 100644
+--- a/net/netfilter/nf_flow_table_ip.c
++++ b/net/netfilter/nf_flow_table_ip.c
+@@ -24,6 +24,9 @@ static int nf_flow_state_check(struct flow_offload *flow, int proto,
+ {
+ 	struct tcphdr *tcph;
+ 
++	if (IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && proto == IPPROTO_ESP && skb_sec_path(skb))
++		return -1;
++
+ 	if (proto != IPPROTO_TCP)
+ 		return 0;
+ 
+@@ -196,6 +199,14 @@ static int nf_flow_tuple_ip(struct nf_flowtable_ctx *ctx, struct sk_buff *skb,
+ 
+ 	ipproto = iph->protocol;
+ 	switch (ipproto) {
++	case IPPROTO_ESP:
++		if (!IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) || iph->version != 4 ||
++		    ip_fast_csum((u8 *)iph, iph->ihl) ||
++		    ntohs(iph->tot_len) < sizeof(*iph) + sizeof(struct ip_esp_hdr) ||
++		    ntohs(iph->tot_len) > skb->len - ctx->offset)
++			return -1;
++		ctx->hdrsize = sizeof(struct ip_esp_hdr);
++		break;
+ 	case IPPROTO_TCP:
+ 		ctx->hdrsize = sizeof(struct tcphdr);
+ 		break;
+@@ -593,14 +604,17 @@ static void nf_flow_nat_ipv6(const struct flow_offload *flow,
+ 			     enum flow_offload_tuple_dir dir,
+ 			     struct ipv6hdr *ip6h)
+ {
++	bool has_ports = ip6h->nexthdr == IPPROTO_TCP || ip6h->nexthdr == IPPROTO_UDP;
+ 	unsigned int thoff = sizeof(*ip6h);
+ 
+ 	if (test_bit(NF_FLOW_SNAT, &flow->flags)) {
+-		nf_flow_snat_port(flow, skb, thoff, ip6h->nexthdr, dir);
++		if (has_ports)
++			nf_flow_snat_port(flow, skb, thoff, ip6h->nexthdr, dir);
+ 		nf_flow_snat_ipv6(flow, skb, ip6h, thoff, dir);
+ 	}
+ 	if (test_bit(NF_FLOW_DNAT, &flow->flags)) {
+-		nf_flow_dnat_port(flow, skb, thoff, ip6h->nexthdr, dir);
++		if (has_ports)
++			nf_flow_dnat_port(flow, skb, thoff, ip6h->nexthdr, dir);
+ 		nf_flow_dnat_ipv6(flow, skb, ip6h, thoff, dir);
+ 	}
+ }
+@@ -621,6 +635,13 @@ static int nf_flow_tuple_ipv6(struct nf_flowtable_ctx *ctx, struct sk_buff *skb,
+ 
+ 	nexthdr = ip6h->nexthdr;
+ 	switch (nexthdr) {
++	case IPPROTO_ESP:
++		if (!IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) || ip6h->version != 6 ||
++		    ntohs(ip6h->payload_len) < sizeof(struct ip_esp_hdr) ||
++		    ntohs(ip6h->payload_len) > skb->len - thoff)
++			return -1;
++		ctx->hdrsize = sizeof(struct ip_esp_hdr);
++		break;
+ 	case IPPROTO_TCP:
+ 		ctx->hdrsize = sizeof(struct tcphdr);
+ 		break;
+diff --git a/net/netfilter/nf_flow_table_path.c b/net/netfilter/nf_flow_table_path.c
+index ca62797..3925d15 100644
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -8,6 +8,7 @@
+ #include <linux/netfilter/nf_conntrack_common.h>
+ #include <linux/netfilter/nf_tables.h>
+ #include <net/ip.h>
++#include <net/ip6_route.h>
+ #include <net/inet_dscp.h>
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_tables_core.h>
+@@ -269,10 +270,20 @@ static int nft_dev_forward_path(struct nf_flow_route *route,
+ 	return 0;
+ }
+ 
++static bool nft_flow_esp_unicast(const struct dst_entry *dst, u8 family)
++{
++	if (dst_xfrm(dst))
++		return false;
++	if (family == NFPROTO_IPV4)
++		return dst_rtable(dst)->rt_type == RTN_UNICAST;
++	return !(dst_rt6_info(dst)->rt6i_flags & (RTF_LOCAL | RTF_ANYCAST | RTF_REJECT));
++}
++
+ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 		   struct nf_flow_route *route, enum ip_conntrack_dir dir,
+ 		   struct nft_flowtable *ft)
+ {
++	bool esp = IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && nf_ct_protonum(ct) == IPPROTO_ESP;
+ 	struct dst_entry *this_dst = skb_dst(pkt->skb);
+ 	struct dst_entry *other_dst = NULL;
+ 	struct flowi fl;
+@@ -299,6 +310,9 @@ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 		break;
+ 	}
+ 
++	if (esp)
++		fl.flowi_proto = IPPROTO_ESP;
++
+ 	if (!dst_hold_safe(this_dst))
+ 		return -ENOENT;
+ 
+@@ -310,6 +324,9 @@ int nft_flow_route(const struct nft_pktinfo *pkt, const struct nf_conn *ct,
+ 
+ 	nft_default_forward_path(route, this_dst, dir);
+ 	nft_default_forward_path(route, other_dst, !dir);
++	if (esp && (!nft_flow_esp_unicast(this_dst, nft_pf(pkt)) ||
++		    !nft_flow_esp_unicast(other_dst, nft_pf(pkt))))
++		goto err_dst_release;
+ 
+ 	if (route->tuple[dir].xmit_type	== FLOW_OFFLOAD_XMIT_NEIGH &&
+ 	    nft_dev_forward_path(route, ct, dir, ft) < 0)
+diff --git a/net/netfilter/nft_flow_offload.c b/net/netfilter/nft_flow_offload.c
+index 105538d..3da463d 100644
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -37,6 +37,37 @@ static bool nft_flow_offload_skip(struct sk_buff *skb, int family)
+ 	return false;
+ }
+ 
++static bool nft_flow_esp_packet(const struct nft_pktinfo *pkt,
++				const struct nf_conn *ct)
++{
++	const struct sk_buff *skb = pkt->skb;
++
++	if (!IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) ||
++	    !test_bit(IPS_SEEN_REPLY_BIT, &ct->status) ||
++	    ct->status & IPS_FIXED_TIMEOUT || !nf_flow_esp_xfrm_ok(nft_net(pkt)))
++		return false;
++
++	/* RELATED errors carry the quoted ESP connection on an ICMP skb. */
++	switch (nft_pf(pkt)) {
++	case NFPROTO_IPV4:
++		if (ip_hdr(skb)->protocol != IPPROTO_ESP ||
++		    ip_hdrlen(skb) != sizeof(struct iphdr) ||
++		    ip_is_fragment(ip_hdr(skb)) || IPCB(skb)->frag_max_size ||
++		    (ct->status & IPS_NAT_MASK))
++			return false;
++		break;
++	case NFPROTO_IPV6:
++		if (ipv6_hdr(skb)->nexthdr != IPPROTO_ESP ||
++		    (IP6CB(skb)->flags & IP6SKB_FRAGMENTED))
++			return false;
++		break;
++	default:
++		return false;
++	}
++
++	return skb->len >= nft_thoff(pkt) + sizeof(struct ip_esp_hdr);
++}
++
+ static void flow_offload_ct_tcp(struct nf_conn *ct)
+ {
+ 	/* conntrack will not see all packets, disable tcp window validation. */
+@@ -94,6 +125,10 @@ static void nft_flow_offload_eval(const struct nft_expr *expr,
+ 		break;
+ 	case IPPROTO_UDP:
+ 		break;
++	case IPPROTO_ESP:
++		if (!nft_flow_esp_packet(pkt, ct))
++			goto out;
++		break;
+ #ifdef CONFIG_NF_CT_PROTO_GRE
+ 	case IPPROTO_GRE: {
+ 		struct nf_conntrack_tuple *tuple;
