@@ -1,0 +1,200 @@
+Subject: [PATCH] net: airoha: offload native IPv6 ESP on capable PPE callbacks
+
+The AN7581 and AN7583 PPEs forward ordinary IPv6 ESP using an
+address/protocol lookup. Mark the driver callbacks which support this
+packet format and send ESP rules only to those callbacks. Require exact
+IPv6 addresses, protocol 50 and unfragmented traffic. Keep IPv4 ESP in
+the software flowtable.
+
+Recheck the forwarding namespace's XFRM policy before queuing or
+installing the rule. Hardware deletion still follows the asynchronous
+flowtable garbage collection path when policy changes. The generic ESP
+patch uses software forwarding to recheck policy on each packet.
+
+---
+ Documentation/networking/nf_flowtable.rst |  5 +++++
+ drivers/net/ethernet/airoha/airoha_eth.c  |  3 +++
+ drivers/net/ethernet/airoha/airoha_ppe.c  | 25 +++++++++++++++++--------
+ include/net/flow_offload.h                |  1 +
+ include/net/netfilter/nf_flow_table.h     |  2 ++
+ net/netfilter/nf_flow_table_core.c        | 11 ++++++++++-
+ net/netfilter/nf_flow_table_offload.c     | 15 +++++++++++++++
+ 7 files changed, 53 insertions(+), 9 deletions(-)
+
+diff --git a/Documentation/networking/nf_flowtable.rst b/Documentation/networking/nf_flowtable.rst
+index d075035..66eb467 100644
+--- a/Documentation/networking/nf_flowtable.rst
++++ b/Documentation/networking/nf_flowtable.rst
+@@ -100,6 +100,11 @@ extension headers use regular forwarding. Local IPsec processing also uses the
+ regular stack. The fast path defers to XFRM whenever the network namespace has
+ forwarding or output policies, or a blocking default for either direction.
+ 
++On AN7581 and AN7583, a hardware-enabled flowtable can offload plain IPv6
++ESP to the Ethernet PPE. The PPE removes active entries asynchronously after
++an XFRM policy change. Use a software flowtable when a new policy must take
++effect on the next packet.
++
+ Example configuration
+ ---------------------
+ 
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 79367c3..03513fc 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3871,6 +3871,7 @@ static int airoha_dev_setup_tc_block(struct net_device *dev,
+ 				     struct flow_block_offload *f)
+ {
+ 	flow_setup_cb_t *cb = airoha_dev_setup_tc_block_cb;
++	struct airoha_gdm_dev *gdm = netdev_priv(dev);
+ 	static LIST_HEAD(block_cb_list);
+ 	struct flow_block_cb *block_cb;
+ 
+@@ -3889,6 +3890,8 @@ static int airoha_dev_setup_tc_block(struct net_device *dev,
+ 		if (IS_ERR(block_cb))
+ 			return PTR_ERR(block_cb);
+ 
++		block_cb->flowtable_plain_esp = airoha_is_7581(gdm->eth) ||
++					       airoha_is_7583(gdm->eth);
+ 		flow_block_cb_incref(block_cb);
+ 		flow_block_cb_add(block_cb, f);
+ 		list_add_tail(&block_cb->driver_list, &block_cb_list);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index c4b319f..ad35b3b 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1723,24 +1723,33 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+ 		return -EOPNOTSUPP;
+ 
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC))
++		return -EOPNOTSUPP;
++
++	flow_rule_match_basic(rule, &basic);
++	l4proto = basic.key->ip_proto;
++
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
+ 		struct flow_match_control match;
++		u32 allowed = 0;
+ 
+ 		flow_rule_match_control(rule, &match);
+ 		addr_type = match.key->addr_type;
+-		if (flow_rule_has_control_flags(match.mask->flags,
+-						f->common.extack))
++		/* The IPv6 PPE parser punts fragment and other extension headers. */
++		if (supports_3t && f->from_flowtable && l4proto == IPPROTO_ESP &&
++		    addr_type == FLOW_DISSECTOR_KEY_IPV6_ADDRS) {
++			if (match.mask->flags != FLOW_DIS_IS_FRAGMENT || match.key->flags)
++				return -EOPNOTSUPP;
++			allowed = FLOW_DIS_IS_FRAGMENT;
++		}
++
++		if (!flow_rule_is_supp_control_flags(allowed, match.mask->flags,
++						     f->common.extack))
+ 			return -EOPNOTSUPP;
+ 	} else {
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC))
+-		return -EOPNOTSUPP;
+-
+-	flow_rule_match_basic(rule, &basic);
+-	l4proto = basic.key->ip_proto;
+-
+ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IP)) {
+ 		struct flow_match_ip match;
+ 
+diff --git a/include/net/flow_offload.h b/include/net/flow_offload.h
+index 2d5d791..210a36e 100644
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -626,6 +626,7 @@ struct flow_block_cb {
+ 	void			(*release)(void *cb_priv);
+ 	struct flow_block_indr	indr;
+ 	unsigned int		refcnt;
++	bool			flowtable_plain_esp;
+ };
+ 
+ struct flow_block_cb *flow_block_cb_alloc(flow_setup_cb_t *cb,
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+index 12a032d..4607c23 100644
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -321,6 +321,8 @@ static inline bool nf_flow_passthrough_xfrm_ok(const struct net *net)
+ #endif
+ }
+ 
++bool nf_flow_hw_esp_ok(const struct nf_conn *ct);
++
+ struct flow_offload_tuple_rhash *flow_offload_lookup(struct nf_flowtable *flow_table,
+ 						     struct flow_offload_tuple *tuple);
+ void nf_flow_table_gc_run(struct nf_flowtable *flow_table);
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+index 5ac656f..d6e52c6 100644
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -355,6 +355,15 @@ unsigned long flow_offload_get_timeout(struct flow_offload *flow)
+ 	return timeout;
+ }
+ 
++bool nf_flow_hw_esp_ok(const struct nf_conn *ct)
++{
++	if (nf_ct_protonum(ct) != IPPROTO_ESP)
++		return true;
++
++	return IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) &&
++	       nf_ct_l3num(ct) == NFPROTO_IPV6 && nf_flow_passthrough_xfrm_ok(nf_ct_net(ct));
++}
++
+ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
+ {
+ 	int err;
+@@ -381,7 +390,7 @@ int flow_offload_add(struct nf_flowtable *flow_table, struct flow_offload *flow)
+ 	nf_ct_refresh(flow->ct, NF_CT_DAY);
+ 
+ 	if (nf_flowtable_hw_offload(flow_table) &&
+-	    !(IS_ENABLED(CONFIG_NF_FLOW_TABLE_ESP) && nf_ct_protonum(flow->ct) == IPPROTO_ESP)) {
++	    nf_flow_hw_esp_ok(flow->ct)) {
+ 		__set_bit(NF_FLOW_HW, &flow->flags);
+ 		nf_flow_offload_add(flow_table, flow);
+ 	}
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index 20fd66a..47f017e 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -185,6 +185,14 @@ static int nf_flow_rule_match(struct nf_flow_match *match,
+ 		mask->tcp.flags = cpu_to_be16(be32_to_cpu(TCP_FLAG_RST | TCP_FLAG_FIN) >> 16);
+ 		match->dissector.used_keys |= BIT_ULL(FLOW_DISSECTOR_KEY_TCP);
+ 		break;
++#ifdef CONFIG_NF_FLOW_TABLE_ESP
++	case IPPROTO_ESP:
++		if (tuple->l3proto != NFPROTO_IPV6)
++			return -EOPNOTSUPP;
++
++		mask->control.flags |= FLOW_DIS_IS_FRAGMENT;
++		break;
++#endif
+ 	case IPPROTO_UDP:
+ 	case IPPROTO_GRE:
+ 		break;
+@@ -946,6 +954,10 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 
+ 	down_read(&flowtable->flow_block_lock);
+ 	list_for_each_entry(block_cb, block_cb_list, list) {
++		if (flow->tuplehash[dir].tuple.l4proto == IPPROTO_ESP &&
++		    !block_cb->flowtable_plain_esp)
++			continue;
++
+ 		err = block_cb->cb(TC_SETUP_CLSFLOWER, &cls_flow,
+ 				   block_cb->cb_priv);
+ 		if (err < 0)
+@@ -1002,6 +1014,9 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+ 	struct nf_flow_rule *flow_rule[FLOW_OFFLOAD_DIR_MAX];
+ 	int err;
+ 
++	if (!nf_flow_hw_esp_ok(offload->flow->ct))
++		return;
++
+ 	err = nf_flow_offload_alloc(offload, flow_rule);
+ 	if (err < 0)
+ 		return;
