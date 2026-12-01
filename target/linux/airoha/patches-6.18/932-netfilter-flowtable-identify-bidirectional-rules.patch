@@ -1,0 +1,58 @@
+Subject: [PATCH] netfilter: flowtable: identify flowtable rules and their reverse direction
+
+Flowtable offload and TC flower use the same classifier callback. Mark
+rules from the flowtable so drivers can recognize its supported match
+and action semantics. For bidirectional replacements, pass the opposite
+tuple's cookie alongside the current rule's cookie.
+
+A PPE that gets an IPv6 NAT address from a second hardware entry needs
+to associate both directions before binding them. The cookie preserves
+this association through NAT without guessing the peer from its tuple.
+
+OpenAI Codex assisted with implementation and patch preparation.
+
+---
+ include/net/flow_offload.h            | 2 ++
+ net/netfilter/nf_flow_table_offload.c | 7 ++++++-
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/include/net/flow_offload.h b/include/net/flow_offload.h
+index 70a02ee..2d5d791 100644
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -695,7 +695,9 @@ struct flow_cls_offload {
+ 	struct flow_cls_common_offload common;
+ 	enum flow_cls_command command;
+ 	bool use_act_stats;
++	bool from_flowtable;
+ 	unsigned long cookie;
++	unsigned long flowtable_peer_cookie; /* Opposite rule for bidirectional offload. */
+ 	struct flow_rule *rule;
+ 	struct flow_stats stats;
+ 	u32 classid;
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index 7f2bd3c..20fd66a 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -917,6 +917,7 @@ static void nf_flow_offload_init(struct flow_cls_offload *cls_flow,
+ 	cls_flow->common.prio = priority;
+ 	cls_flow->common.extack = extack;
+ 	cls_flow->command = cmd;
++	cls_flow->from_flowtable = true;
+ 	cls_flow->cookie = (unsigned long)tuple;
+ }
+ 
+@@ -936,8 +937,12 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 
+ 	nf_flow_offload_init(&cls_flow, proto, priority, cmd,
+ 			     &flow->tuplehash[dir].tuple, &extack);
+-	if (cmd == FLOW_CLS_REPLACE)
++	if (cmd == FLOW_CLS_REPLACE) {
+ 		cls_flow.rule = flow_rule->rule;
++		if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags))
++			cls_flow.flowtable_peer_cookie =
++				(unsigned long)&flow->tuplehash[!dir].tuple;
++	}
+ 
+ 	down_read(&flowtable->flow_block_lock);
+ 	list_for_each_entry(block_cb, block_cb_list, list) {
