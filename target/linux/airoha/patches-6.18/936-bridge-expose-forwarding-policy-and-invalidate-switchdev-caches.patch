@@ -1,0 +1,423 @@
+Subject: [PATCH] bridge: expose forwarding policy and invalidate switchdev caches
+
+A switchdev driver that caches known-unicast forwarding decisions needs
+to quiesce hardware as soon as a bridge port stops forwarding or a
+software packet hook takes over. STP notifications can be deferred, and
+some FDB changes only notify software listeners.
+
+Notify cache consumers synchronously after publishing changes to port
+state, port flags, bridge promiscuity and FDB entries. Cover netdevice,
+TCX and XDP hook installation and creation of the first bridge CFM
+maintenance endpoint. Expose bridge CFM state. Guard notifications with
+a static key enabled while a cache consumer is registered.
+
+Add an RCU helper to resolve the ingress PVID and look up forwarding
+membership and tagging flags on each port. Leave forwarding to the
+bridge when it needs software VLAN accounting. Invalidate caches when
+per-VLAN state or statistics change, or when a port VLAN deletion fails
+after clearing the PVID.
+
+OpenAI Codex assisted with implementation and testing.
+
+---
+ include/linux/if_bridge.h    | 17 +++++++++++++++++
+ include/net/switchdev.h      | 26 +++++++++++++++++++++++++
+ include/net/tcx.h            |  3 +++
+ net/bridge/br_cfm.c          | 17 ++++++++++++++---
+ net/bridge/br_fdb.c          |  2 ++
+ net/bridge/br_if.c           |  3 +++
+ net/bridge/br_stp.c          |  1 +
+ net/bridge/br_switchdev.c    |  4 +++-
+ net/bridge/br_vlan.c         | 45 ++++++++++++++++++++++++++++++++++++++++++++
+ net/bridge/br_vlan_options.c |  2 ++
+ net/core/dev.c               |  5 +++++
+ net/netfilter/core.c         |  3 +++
+ net/switchdev/Kconfig        |  4 ++++
+ net/switchdev/switchdev.c    | 22 ++++++++++++++++++++++
+ 14 files changed, 150 insertions(+), 4 deletions(-)
+
+diff --git a/include/linux/if_bridge.h b/include/linux/if_bridge.h
+index 56b76fb..5ba1058 100644
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -120,6 +120,8 @@ int br_vlan_get_info(const struct net_device *dev, u16 vid,
+ 		     struct bridge_vlan_info *p_vinfo);
+ int br_vlan_get_info_rcu(const struct net_device *dev, u16 vid,
+ 			 struct bridge_vlan_info *p_vinfo);
++bool br_vlan_get_fwd_info_rcu(const struct net_device *dev, u16 vid,
++			      struct bridge_vlan_info *info);
+ bool br_mst_enabled(const struct net_device *dev);
+ int br_mst_get_info(const struct net_device *dev, u16 msti, unsigned long *vids);
+ int br_mst_get_state(const struct net_device *dev, u16 msti, u8 *state);
+@@ -156,6 +158,12 @@ static inline int br_vlan_get_info_rcu(const struct net_device *dev, u16 vid,
+ 	return -EINVAL;
+ }
+ 
++static inline bool br_vlan_get_fwd_info_rcu(const struct net_device *dev, u16 vid,
++					    struct bridge_vlan_info *info)
++{
++	return false;
++}
++
+ static inline bool br_mst_enabled(const struct net_device *dev)
+ {
+ 	return false;
+@@ -173,6 +181,15 @@ static inline int br_mst_get_state(const struct net_device *dev, u16 msti,
+ }
+ #endif
+ 
++#if IS_REACHABLE(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_BRIDGE_CFM)
++bool br_cfm_enabled(const struct net_device *dev);
++#else
++static inline bool br_cfm_enabled(const struct net_device *dev)
++{
++	return false;
++}
++#endif
++
+ #if IS_ENABLED(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_NET_SWITCHDEV)
+ struct net_device *br_switchdev_fdb_find_port(const struct net_device *br_dev,
+ 					      const unsigned char *addr,
+diff --git a/include/net/switchdev.h b/include/net/switchdev.h
+index 8346b0d..dee56a7 100644
+--- a/include/net/switchdev.h
++++ b/include/net/switchdev.h
+@@ -230,6 +230,7 @@ enum switchdev_notifier_type {
+ 	SWITCHDEV_BRPORT_OFFLOADED,
+ 	SWITCHDEV_BRPORT_UNOFFLOADED,
+ 	SWITCHDEV_BRPORT_REPLAY,
++	SWITCHDEV_BRPORT_CHANGED, /* Atomic. Quiesce cached unicast forwarding. */
+ };
+ 
+ struct switchdev_notifier_info {
+@@ -525,4 +526,29 @@ switchdev_handle_port_attr_set(struct net_device *dev,
+ }
+ #endif
+ 
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++DECLARE_STATIC_KEY_FALSE(switchdev_fwd_cache_key);
++int switchdev_fwd_cache_register(struct notifier_block *nb);
++void switchdev_fwd_cache_unregister(struct notifier_block *nb);
++#endif
++
++static inline bool switchdev_fwd_cache_active(void)
++{
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++	return static_branch_unlikely(&switchdev_fwd_cache_key);
++#else
++	return false;
++#endif
++}
++
++/* Called after publishing a forwarding change, before returning to its caller. */
++static inline void switchdev_fwd_cache_invalidate(struct net_device *dev)
++{
++	if (switchdev_fwd_cache_active()) {
++		struct switchdev_notifier_info info = {};
++
++		call_switchdev_notifiers(SWITCHDEV_BRPORT_CHANGED, dev, &info, NULL);
++	}
++}
++
+ #endif /* _LINUX_SWITCHDEV_H_ */
+diff --git a/include/net/tcx.h b/include/net/tcx.h
+index 23a61af..8de320e 100644
+--- a/include/net/tcx.h
++++ b/include/net/tcx.h
+@@ -7,6 +7,7 @@
+ #include <linux/bpf_mprog.h>
+ 
+ #include <net/sch_generic.h>
++#include <net/switchdev.h>
+ 
+ struct mini_Qdisc;
+ 
+@@ -62,6 +63,8 @@ tcx_entry_update(struct net_device *dev, struct bpf_mprog_entry *entry,
+ 		rcu_assign_pointer(dev->tcx_ingress, entry);
+ 	else
+ 		rcu_assign_pointer(dev->tcx_egress, entry);
++	if (entry)
++		switchdev_fwd_cache_invalidate(dev);
+ }
+ 
+ static inline struct bpf_mprog_entry *
+diff --git a/net/bridge/br_cfm.c b/net/bridge/br_cfm.c
+index 85ca5b0..627fbba 100644
+--- a/net/bridge/br_cfm.c
++++ b/net/bridge/br_cfm.c
+@@ -2,8 +2,18 @@
+ 
+ #include <linux/cfm_bridge.h>
+ #include <uapi/linux/cfm_bridge.h>
++#include <net/switchdev.h>
+ #include "br_private_cfm.h"
+ 
++bool br_cfm_enabled(const struct net_device *dev)
++{
++	if (!netif_is_bridge_master(dev))
++		return false;
++
++	return br_opt_get(netdev_priv(dev), BROPT_CFM_ENABLED);
++}
++EXPORT_SYMBOL_GPL(br_cfm_enabled);
++
+ static struct br_cfm_mep *br_mep_find(struct net_bridge *br, u32 instance)
+ {
+ 	struct br_cfm_mep *mep;
+@@ -553,10 +563,11 @@ int br_cfm_mep_create(struct net_bridge *br,
+ 	INIT_HLIST_HEAD(&mep->peer_mep_list);
+ 	INIT_DELAYED_WORK(&mep->ccm_tx_dwork, ccm_tx_work_expired);
+ 
+-	if (hlist_empty(&br->mep_list))
+-		br_opt_toggle(br, BROPT_CFM_ENABLED, true);
+-
+ 	hlist_add_tail_rcu(&mep->head, &br->mep_list);
++	if (!br_opt_get(br, BROPT_CFM_ENABLED)) {
++		br_opt_toggle(br, BROPT_CFM_ENABLED, true);
++		switchdev_fwd_cache_invalidate(br->dev);
++	}
+ 
+ 	return 0;
+ }
+diff --git a/net/bridge/br_fdb.c b/net/bridge/br_fdb.c
+index fe85c8f..afdff94 100644
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -184,6 +184,8 @@ static void fdb_notify(struct net_bridge *br,
+ 
+ 	if (swdev_notify)
+ 		br_switchdev_fdb_notify(br, fdb, type);
++	else
++		switchdev_fwd_cache_invalidate(br->dev);
+ 
+ 	skb = nlmsg_new(fdb_nlmsg_size(), GFP_ATOMIC);
+ 	if (skb == NULL)
+diff --git a/net/bridge/br_if.c b/net/bridge/br_if.c
+index 5bcd1ac..cfcd0a4 100644
+--- a/net/bridge/br_if.c
++++ b/net/bridge/br_if.c
+@@ -762,6 +762,9 @@ void br_port_flags_change(struct net_bridge_port *p, unsigned long mask)
+ {
+ 	struct net_bridge *br = p->br;
+ 
++	if (mask)
++		switchdev_fwd_cache_invalidate(p->dev);
++
+ 	if (mask & BR_AUTO_MASK)
+ 		nbp_update_port_count(br);
+ 
+diff --git a/net/bridge/br_stp.c b/net/bridge/br_stp.c
+index 76a2df1..679bb39 100644
+--- a/net/bridge/br_stp.c
++++ b/net/bridge/br_stp.c
+@@ -43,6 +43,7 @@ void br_set_state(struct net_bridge_port *p, unsigned int state)
+ 		return;
+ 
+ 	p->state = state;
++	switchdev_fwd_cache_invalidate(p->dev);
+ 	if (br_opt_get(p->br, BROPT_MST_ENABLED)) {
+ 		err = br_mst_set_state(p, 0, state, NULL);
+ 		if (err)
+diff --git a/net/bridge/br_switchdev.c b/net/bridge/br_switchdev.c
+index fe27bd6..d38a204 100644
+--- a/net/bridge/br_switchdev.c
++++ b/net/bridge/br_switchdev.c
+@@ -203,8 +203,10 @@ br_switchdev_fdb_notify(struct net_bridge *br,
+ {
+ 	struct switchdev_notifier_fdb_info item;
+ 
+-	if (!br_switchdev_fdb_notifies(fdb))
++	if (!br_switchdev_fdb_notifies(fdb)) {
++		switchdev_fwd_cache_invalidate(br->dev);
+ 		return;
++	}
+ 
+ 	br_switchdev_fdb_populate(br, &item, fdb, NULL);
+ 
+diff --git a/net/bridge/br_vlan.c b/net/bridge/br_vlan.c
+index d6a4092..916444b 100644
+--- a/net/bridge/br_vlan.c
++++ b/net/bridge/br_vlan.c
+@@ -427,6 +427,9 @@ static int __vlan_del(struct net_bridge_vlan *v)
+ 
+ 	br_vlan_put_master(masterv);
+ out:
++	/* A device can veto deletion after the software PVID was cleared. */
++	if (err && p)
++		switchdev_fwd_cache_invalidate(p->dev);
+ 	return err;
+ }
+ 
+@@ -1024,7 +1027,10 @@ int br_vlan_set_stats(struct net_bridge *br, unsigned long val)
+ 	switch (val) {
+ 	case 0:
+ 	case 1:
++		if (br_opt_get(br, BROPT_VLAN_STATS_ENABLED) == !!val)
++			break;
+ 		br_opt_toggle(br, BROPT_VLAN_STATS_ENABLED, !!val);
++		switchdev_fwd_cache_invalidate(br->dev);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -1559,6 +1565,45 @@ int br_vlan_get_info_rcu(const struct net_device *dev, u16 vid,
+ }
+ EXPORT_SYMBOL_GPL(br_vlan_get_info_rcu);
+ 
++/**
++ * br_vlan_get_fwd_info_rcu - look up a port VLAN for cached forwarding
++ * @dev: bridge port
++ * @vid: bridge VLAN ID, or zero to classify an ingress frame by its PVID
++ * @info: resolved VLAN ID and port VLAN flags
++ *
++ * Return true when the port VLAN is forwarding and the bridge does not
++ * require software VLAN accounting. The caller must hold the RCU read lock.
++ */
++bool br_vlan_get_fwd_info_rcu(const struct net_device *dev, u16 vid,
++			      struct bridge_vlan_info *info)
++{
++	struct net_bridge_port *p = br_port_get_check_rcu(dev);
++	struct net_bridge_vlan_group *vg;
++	struct net_bridge_vlan *v;
++	u16 pvid;
++
++	if (!p || !br_opt_get(p->br, BROPT_VLAN_ENABLED) ||
++	    br_opt_get(p->br, BROPT_VLAN_STATS_ENABLED))
++		return false;
++
++	vg = nbp_vlan_group_rcu(p);
++	pvid = br_get_pvid(vg);
++	if (!vid) {
++		if (!pvid || br_vlan_get_pvid_state(vg) != BR_STATE_FORWARDING)
++			return false;
++		vid = pvid;
++	}
++
++	v = br_vlan_find(vg, vid);
++	if (!v || br_vlan_get_state(v) != BR_STATE_FORWARDING)
++		return false;
++
++	info->vid = vid;
++	info->flags = br_vlan_flags(v, pvid);
++	return true;
++}
++EXPORT_SYMBOL_GPL(br_vlan_get_fwd_info_rcu);
++
+ static int br_vlan_is_bind_vlan_dev(const struct net_device *dev)
+ {
+ 	return is_vlan_dev(dev) &&
+diff --git a/net/bridge/br_vlan_options.c b/net/bridge/br_vlan_options.c
+index 4a736e0..ea77c6f 100644
+--- a/net/bridge/br_vlan_options.c
++++ b/net/bridge/br_vlan_options.c
+@@ -5,6 +5,7 @@
+ #include <linux/rtnetlink.h>
+ #include <linux/slab.h>
+ #include <net/ip_tunnels.h>
++#include <net/switchdev.h>
+ 
+ #include "br_private.h"
+ #include "br_private_tunnel.h"
+@@ -123,6 +124,7 @@ static int br_vlan_modify_state(struct net_bridge_vlan_group *vg,
+ 		br_vlan_set_pvid_state(vg, state);
+ 
+ 	br_vlan_set_state(v, state);
++	switchdev_fwd_cache_invalidate(br->dev);
+ 	*changed = true;
+ 
+ 	return 0;
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 559ef6d..d52e7dd 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -112,6 +112,7 @@
+ #include <net/checksum.h>
+ #include <net/xfrm.h>
+ #include <net/tcx.h>
++#include <net/switchdev.h>
+ #include <linux/highmem.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -9552,6 +9553,8 @@ static int __dev_set_promiscuity(struct net_device *dev, int inc, bool notify)
+ 		}
+ 
+ 		dev_change_rx_flags(dev, IFF_PROMISC);
++		if ((flags & IFF_PROMISC) && netif_is_bridge_master(dev))
++			switchdev_fwd_cache_invalidate(dev);
+ 	}
+ 	if (notify) {
+ 		/* The ops lock is only required to ensure consistent locking
+@@ -10471,6 +10474,8 @@ static int dev_xdp_attach(struct net_device *dev, struct netlink_ext_ack *extack
+ 		dev_xdp_set_link(dev, mode, link);
+ 	else
+ 		dev_xdp_set_prog(dev, mode, new_prog);
++	if (new_prog)
++		switchdev_fwd_cache_invalidate(dev);
+ 	if (cur_prog)
+ 		bpf_prog_put(cur_prog);
+ 
+diff --git a/net/netfilter/core.c b/net/netfilter/core.c
+index b40e2d5..0cde5c4 100644
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -25,6 +25,7 @@
+ #include <net/net_namespace.h>
+ #include <net/netfilter/nf_queue.h>
+ #include <net/sock.h>
++#include <net/switchdev.h>
+ 
+ #include "nf_internals.h"
+ 
+@@ -434,6 +435,8 @@ static int __nf_register_net_hook(struct net *net, int pf,
+ 	if (!IS_ERR(new_hooks)) {
+ 		hooks_validate(new_hooks);
+ 		rcu_assign_pointer(*pp, new_hooks);
++		if (nf_ingress_hook(reg, pf) || nf_egress_hook(reg, pf))
++			switchdev_fwd_cache_invalidate(reg->dev);
+ 	}
+ 
+ 	mutex_unlock(&nf_hook_mutex);
+diff --git a/net/switchdev/Kconfig b/net/switchdev/Kconfig
+index 18a2d98..2a8e95b 100644
+--- a/net/switchdev/Kconfig
++++ b/net/switchdev/Kconfig
+@@ -12,3 +12,7 @@ config NET_SWITCHDEV
+ 	  meaning of the word "switch". This include devices supporting L2/L3 but
+ 	  also various flow offloading chips, including switches embedded into
+ 	  SR-IOV NICs.
++
++config BRIDGE_SWITCHDEV_FWD_CACHE
++	bool
++	depends on NET_SWITCHDEV
+diff --git a/net/switchdev/switchdev.c b/net/switchdev/switchdev.c
+index 4d5fbac..e076657 100644
+--- a/net/switchdev/switchdev.c
++++ b/net/switchdev/switchdev.c
+@@ -516,6 +516,28 @@ int call_switchdev_notifiers(unsigned long val, struct net_device *dev,
+ }
+ EXPORT_SYMBOL_GPL(call_switchdev_notifiers);
+ 
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++struct static_key_false switchdev_fwd_cache_key = STATIC_KEY_FALSE_INIT;
++EXPORT_SYMBOL_GPL(switchdev_fwd_cache_key);
++
++int switchdev_fwd_cache_register(struct notifier_block *nb)
++{
++	int err = register_switchdev_notifier(nb);
++
++	if (!err)
++		static_branch_inc(&switchdev_fwd_cache_key);
++	return err;
++}
++EXPORT_SYMBOL_GPL(switchdev_fwd_cache_register);
++
++void switchdev_fwd_cache_unregister(struct notifier_block *nb)
++{
++	unregister_switchdev_notifier(nb);
++	static_branch_dec(&switchdev_fwd_cache_key);
++}
++EXPORT_SYMBOL_GPL(switchdev_fwd_cache_unregister);
++#endif
++
+ int register_switchdev_blocking_notifier(struct notifier_block *nb)
+ {
+ 	struct raw_notifier_head *chain = &switchdev_blocking_notif_chain;
