@@ -17,27 +17,34 @@ bridge when it needs software VLAN accounting. Invalidate caches when
 per-VLAN state or statistics change, or when a port VLAN deletion fails
 after clearing the PVID.
 
+Reference software-learned FDB entries while a hardware forwarding cache
+owns their ageing. Report them as externally learned and expose their
+source-learning deadline to the cache. Keep external learners and
+administrative updates independent of cache references across moves and
+deletion.
+
 OpenAI Codex assisted with implementation and testing.
 
 ---
- include/linux/if_bridge.h    | 17 +++++++++++++++++
- include/net/switchdev.h      | 26 +++++++++++++++++++++++++
- include/net/tcx.h            |  3 +++
- net/bridge/br_cfm.c          | 17 ++++++++++++++---
- net/bridge/br_fdb.c          |  2 ++
- net/bridge/br_if.c           |  3 +++
- net/bridge/br_stp.c          |  1 +
- net/bridge/br_switchdev.c    |  4 +++-
- net/bridge/br_vlan.c         | 45 ++++++++++++++++++++++++++++++++++++++++++++
- net/bridge/br_vlan_options.c |  2 ++
- net/core/dev.c               |  5 +++++
- net/netfilter/core.c         |  3 +++
- net/switchdev/Kconfig        |  4 ++++
- net/switchdev/switchdev.c    | 22 ++++++++++++++++++++++
- 14 files changed, 150 insertions(+), 4 deletions(-)
+ include/linux/if_bridge.h    |  45 ++++++++++++++++
+ include/net/switchdev.h      |  26 +++++++++
+ include/net/tcx.h            |   3 ++
+ net/bridge/br_cfm.c          |  17 ++++--
+ net/bridge/br_fdb.c          | 126 +++++++++++++++++++++++++++++++++++++++----
+ net/bridge/br_if.c           |   3 ++
+ net/bridge/br_private.h      |   5 ++
+ net/bridge/br_stp.c          |   1 +
+ net/bridge/br_switchdev.c    |  22 +++++---
+ net/bridge/br_vlan.c         |  45 ++++++++++++++++
+ net/bridge/br_vlan_options.c |   2 +
+ net/core/dev.c               |   5 ++
+ net/netfilter/core.c         |   3 ++
+ net/switchdev/Kconfig        |   4 ++
+ net/switchdev/switchdev.c    |  22 ++++++++
+ 15 files changed, 309 insertions(+), 20 deletions(-)
 
 diff --git a/include/linux/if_bridge.h b/include/linux/if_bridge.h
-index 56b76fb..5ba1058 100644
+index 56b76fb..3396c31 100644
 --- a/include/linux/if_bridge.h
 +++ b/include/linux/if_bridge.h
 @@ -120,6 +120,8 @@ int br_vlan_get_info(const struct net_device *dev, u16 vid,
@@ -62,7 +69,7 @@ index 56b76fb..5ba1058 100644
  static inline bool br_mst_enabled(const struct net_device *dev)
  {
  	return false;
-@@ -173,6 +181,15 @@ static inline int br_mst_get_state(const struct net_device *dev, u16 msti,
+@@ -173,6 +181,43 @@ static inline int br_mst_get_state(const struct net_device *dev, u16 msti,
  }
  #endif
  
@@ -72,6 +79,34 @@ index 56b76fb..5ba1058 100644
 +static inline bool br_cfm_enabled(const struct net_device *dev)
 +{
 +	return false;
++}
++#endif
++
++struct net_bridge_fdb_entry;
++
++#if IS_REACHABLE(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE)
++struct net_bridge_fdb_entry *br_fdb_offload_get(struct net_device *port,
++						const unsigned char *addr, u16 vid);
++void br_fdb_offload_put(struct net_bridge_fdb_entry *fdb);
++bool br_fdb_offload_expired(const struct net_bridge_fdb_entry *fdb, unsigned long cutoff);
++unsigned long br_fdb_offload_hold_time(const struct net_device *br);
++#else
++static inline struct net_bridge_fdb_entry *
++br_fdb_offload_get(struct net_device *port, const unsigned char *addr, u16 vid)
++{
++	return ERR_PTR(-EOPNOTSUPP);
++}
++
++static inline void br_fdb_offload_put(struct net_bridge_fdb_entry *fdb) {}
++static inline bool br_fdb_offload_expired(const struct net_bridge_fdb_entry *fdb,
++					  unsigned long cutoff)
++{
++	return false;
++}
++
++static inline unsigned long br_fdb_offload_hold_time(const struct net_device *br)
++{
++	return 0;
 +}
 +#endif
 +
@@ -180,10 +215,60 @@ index 85ca5b0..627fbba 100644
  	return 0;
  }
 diff --git a/net/bridge/br_fdb.c b/net/bridge/br_fdb.c
-index fe85c8f..afdff94 100644
+index fe85c8f..3219555 100644
 --- a/net/bridge/br_fdb.c
 +++ b/net/bridge/br_fdb.c
-@@ -184,6 +184,8 @@ static void fdb_notify(struct net_bridge *br,
+@@ -62,14 +62,37 @@ void br_fdb_hash_fini(struct net_bridge *br)
+  */
+ static inline unsigned long hold_time(const struct net_bridge *br)
+ {
+-	return br->topology_change ? br->forward_delay : br->ageing_time;
++	return READ_ONCE(br->topology_change) ? READ_ONCE(br->forward_delay) :
++						READ_ONCE(br->ageing_time);
++}
++
++/* Cache users share ageing responsibility for an existing entry. Keep their
++ * references separate from the flag owned by a genuine external learner so
++ * a cache release cannot undo a later switchdev or administrator update.
++ */
++static bool fdb_cache_claimed(const struct net_bridge_fdb_entry *fdb)
++{
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++	return refcount_read(&fdb->refs) > 1;
++#else
++	return false;
++#endif
++}
++
++static unsigned long fdb_visible_flags(const struct net_bridge_fdb_entry *fdb)
++{
++	unsigned long flags = READ_ONCE(fdb->flags);
++
++	if (fdb_cache_claimed(fdb))
++		flags |= BIT(BR_FDB_ADDED_BY_EXT_LEARN);
++	return flags;
+ }
+ 
+ static inline int has_expired(const struct net_bridge *br,
+ 				  const struct net_bridge_fdb_entry *fdb)
+ {
+-	return !test_bit(BR_FDB_STATIC, &fdb->flags) &&
+-	       !test_bit(BR_FDB_ADDED_BY_EXT_LEARN, &fdb->flags) &&
++	return !(fdb_visible_flags(fdb) &
++		 (BIT(BR_FDB_STATIC) | BIT(BR_FDB_ADDED_BY_EXT_LEARN))) &&
+ 	       time_before_eq(READ_ONCE(fdb->updated) + hold_time(br), jiffies);
+ }
+ 
+@@ -112,7 +135,7 @@ static int fdb_fill_info(struct sk_buff *skb, const struct net_bridge *br,
+ 
+ 	if (test_bit(BR_FDB_OFFLOADED, &fdb->flags))
+ 		ndm->ndm_flags |= NTF_OFFLOADED;
+-	if (test_bit(BR_FDB_ADDED_BY_EXT_LEARN, &fdb->flags))
++	if (fdb_visible_flags(fdb) & BIT(BR_FDB_ADDED_BY_EXT_LEARN))
+ 		ndm->ndm_flags |= NTF_EXT_LEARNED;
+ 	if (test_bit(BR_FDB_STICKY, &fdb->flags))
+ 		ndm->ndm_flags |= NTF_STICKY;
+@@ -184,6 +207,8 @@ static void fdb_notify(struct net_bridge *br,
  
  	if (swdev_notify)
  		br_switchdev_fdb_notify(br, fdb, type);
@@ -192,6 +277,152 @@ index fe85c8f..afdff94 100644
  
  	skb = nlmsg_new(fdb_nlmsg_size(), GFP_ATOMIC);
  	if (skb == NULL)
+@@ -232,6 +257,76 @@ static struct net_bridge_fdb_entry *br_fdb_find(struct net_bridge *br,
+ 	return fdb;
+ }
+ 
++static void fdb_put(struct net_bridge_fdb_entry *fdb)
++{
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++	if (!refcount_dec_and_test(&fdb->refs))
++		return;
++#endif
++	kfree_rcu(fdb, rcu);
++}
++
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++/**
++ * br_fdb_offload_get - take ageing responsibility for a dynamic FDB entry
++ * @port: expected bridge port
++ * @addr: MAC address
++ * @vid: VLAN used by the forwarding database
++ *
++ * Call under RTNL, before taking any lock acquired by an FDB notifier.
++ * The driver must invalidate cached paths on FDB changes. Return a reference
++ * to the exact entry, NULL for an eligible entry with permanent or externally
++ * managed lifetime, or an error if the forwarding decision is no longer valid.
++ */
++struct net_bridge_fdb_entry *br_fdb_offload_get(struct net_device *port,
++						const unsigned char *addr, u16 vid)
++{
++	struct net_bridge_port *p = br_port_get_check_rtnl(port);
++	struct net_bridge_fdb_entry *fdb;
++
++	ASSERT_RTNL();
++	if (!p)
++		return ERR_PTR(-ENOENT);
++
++	spin_lock_bh(&p->br->hash_lock);
++	fdb = br_fdb_find(p->br, addr, vid);
++	if (!fdb || READ_ONCE(fdb->dst) != p || !br_switchdev_fdb_can_offload(fdb)) {
++		fdb = ERR_PTR(-ENOENT);
++	} else if (READ_ONCE(fdb->flags) &
++		   (BIT(BR_FDB_STATIC) | BIT(BR_FDB_ADDED_BY_EXT_LEARN))) {
++		fdb = NULL;
++	} else if (br_fdb_offload_expired(fdb, jiffies - hold_time(p->br))) {
++		fdb = ERR_PTR(-ENOENT);
++	} else {
++		refcount_inc(&fdb->refs);
++	}
++	spin_unlock_bh(&p->br->hash_lock);
++
++	return fdb;
++}
++EXPORT_SYMBOL_GPL(br_fdb_offload_get);
++
++void br_fdb_offload_put(struct net_bridge_fdb_entry *fdb)
++{
++	/* FDB notifications can release the last cache user under hash_lock. */
++	if (fdb)
++		fdb_put(fdb);
++}
++EXPORT_SYMBOL_GPL(br_fdb_offload_put);
++
++bool br_fdb_offload_expired(const struct net_bridge_fdb_entry *fdb, unsigned long cutoff)
++{
++	return fdb && time_before_eq(READ_ONCE(fdb->updated), cutoff);
++}
++EXPORT_SYMBOL_GPL(br_fdb_offload_expired);
++
++unsigned long br_fdb_offload_hold_time(const struct net_device *br)
++{
++	return hold_time(netdev_priv(br));
++}
++EXPORT_SYMBOL_GPL(br_fdb_offload_hold_time);
++#endif
++
+ struct net_device *br_fdb_find_port(const struct net_device *br_dev,
+ 				    const unsigned char *addr,
+ 				    __u16 vid)
+@@ -326,7 +421,7 @@ static void fdb_delete(struct net_bridge *br, struct net_bridge_fdb_entry *f,
+ 	if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED, &f->flags))
+ 		atomic_dec(&br->fdb_n_learned);
+ 	fdb_notify(br, f, RTM_DELNEIGH, swdev_notify);
+-	kfree_rcu(f, rcu);
++	fdb_put(f);
+ }
+ 
+ /* Delete a local entry if no other port had the same address.
+@@ -411,6 +506,9 @@ static struct net_bridge_fdb_entry *fdb_create(struct net_bridge *br,
+ 	WRITE_ONCE(fdb->dst, source);
+ 	fdb->key.vlan_id = vid;
+ 	fdb->flags = flags;
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++	refcount_set(&fdb->refs, 1);
++#endif
+ 	fdb->updated = fdb->used = jiffies;
+ 	err = rhashtable_lookup_insert_fast(&br->fdb_hash_tbl, &fdb->rhnode,
+ 					    br_fdb_rht_params);
+@@ -573,9 +671,15 @@ void br_fdb_cleanup(struct work_struct *work)
+ 
+ 		if (time_after(this_timer, now)) {
+ 			work_delay = min(work_delay, this_timer - now);
++		} else if (fdb_cache_claimed(f)) {
++			/* A cache may release an already expired entry from an FDB
++			 * notifier. Recheck it soon without rearming GC from put.
++			 */
++			work_delay = min_t(unsigned long, work_delay, HZ);
+ 		} else {
+ 			spin_lock_bh(&br->hash_lock);
+-			if (!hlist_unhashed(&f->fdb_node))
++			/* A cache user can claim the entry during the RCU walk. */
++			if (!hlist_unhashed(&f->fdb_node) && has_expired(br, f))
+ 				fdb_delete(br, f, true);
+ 			spin_unlock_bh(&br->hash_lock);
+ 		}
+@@ -700,7 +804,7 @@ static bool __fdb_flush_matches(const struct net_bridge *br,
+ 		return false;
+ 	if (desc->port_ifindex && desc->port_ifindex != port_ifidx)
+ 		return false;
+-	if (desc->flags_mask && (f->flags & desc->flags_mask) != desc->flags)
++	if (desc->flags_mask && (fdb_visible_flags(f) & desc->flags_mask) != desc->flags)
+ 		return false;
+ 
+ 	return true;
+@@ -1045,8 +1149,10 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 			if (unlikely(test_bit(BR_FDB_ADDED_BY_USER, &flags))) {
+ 				set_bit(BR_FDB_ADDED_BY_USER, &fdb->flags);
+ 				if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED,
+-						       &fdb->flags))
++						       &fdb->flags)) {
+ 					atomic_dec(&br->fdb_n_learned);
++					fdb_modified = true;
++				}
+ 			}
+ 			if (unlikely(fdb_modified)) {
+ 				trace_br_fdb_update(br, source, addr, vid, flags);
+@@ -1228,8 +1334,10 @@ static int fdb_add_entry(struct net_bridge *br, struct net_bridge_port *source,
+ 		}
+ 
+ 		set_bit(BR_FDB_ADDED_BY_USER, &fdb->flags);
+-		if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED, &fdb->flags))
++		if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED, &fdb->flags)) {
+ 			atomic_dec(&br->fdb_n_learned);
++			modified = true;
++		}
+ 	}
+ 
+ 	if (fdb_to_nud(br, fdb) != state) {
 diff --git a/net/bridge/br_if.c b/net/bridge/br_if.c
 index 5bcd1ac..cfcd0a4 100644
 --- a/net/bridge/br_if.c
@@ -206,6 +437,29 @@ index 5bcd1ac..cfcd0a4 100644
  	if (mask & BR_AUTO_MASK)
  		nbp_update_port_count(br);
  
+diff --git a/net/bridge/br_private.h b/net/bridge/br_private.h
+index d0fd332..fb0be9e 100644
+--- a/net/bridge/br_private.h
++++ b/net/bridge/br_private.h
+@@ -298,6 +298,10 @@ struct net_bridge_fdb_entry {
+ 	/* write-heavy members should not affect lookups */
+ 	unsigned long			updated ____cacheline_aligned_in_smp;
+ 	unsigned long			used;
++#ifdef CONFIG_BRIDGE_SWITCHDEV_FWD_CACHE
++	/* One reference for the FDB table and one per hardware cache user. */
++	refcount_t			refs;
++#endif
+ 
+ 	struct rcu_head			rcu;
+ };
+@@ -2235,6 +2239,7 @@ int br_switchdev_set_port_flag(struct net_bridge_port *p,
+ 			       unsigned long flags,
+ 			       unsigned long mask,
+ 			       struct netlink_ext_ack *extack);
++bool br_switchdev_fdb_can_offload(const struct net_bridge_fdb_entry *fdb);
+ void br_switchdev_fdb_notify(struct net_bridge *br,
+ 			     const struct net_bridge_fdb_entry *fdb, int type);
+ void br_switchdev_mdb_notify(struct net_device *dev,
 diff --git a/net/bridge/br_stp.c b/net/bridge/br_stp.c
 index 76a2df1..679bb39 100644
 --- a/net/bridge/br_stp.c
@@ -219,10 +473,42 @@ index 76a2df1..679bb39 100644
  		err = br_mst_set_state(p, 0, state, NULL);
  		if (err)
 diff --git a/net/bridge/br_switchdev.c b/net/bridge/br_switchdev.c
-index fe27bd6..d38a204 100644
+index fe27bd6..1136aa0 100644
 --- a/net/bridge/br_switchdev.c
 +++ b/net/bridge/br_switchdev.c
-@@ -203,8 +203,10 @@ br_switchdev_fdb_notify(struct net_bridge *br,
+@@ -157,6 +157,16 @@ static bool br_switchdev_fdb_notifies(const struct net_bridge_fdb_entry *fdb)
+ 	       test_bit(BR_FDB_ADDED_BY_EXT_LEARN, &fdb->flags);
+ }
+ 
++bool br_switchdev_fdb_can_offload(const struct net_bridge_fdb_entry *fdb)
++{
++	if (test_bit(BR_FDB_LOCAL, &fdb->flags) || !br_switchdev_fdb_notifies(fdb))
++		return false;
++
++	/* A hardware learner is not notified back for its own entries. */
++	return !test_bit(BR_FDB_ADDED_BY_EXT_LEARN, &fdb->flags) ||
++	       test_bit(BR_FDB_ADDED_BY_USER, &fdb->flags);
++}
++
+ /**
+  * br_switchdev_fdb_find_port - find the port of an entry switchdev knows of
+  * @br_dev: the bridge device
+@@ -182,13 +192,7 @@ struct net_device *br_switchdev_fdb_find_port(const struct net_device *br_dev,
+ 		return NULL;
+ 
+ 	f = br_fdb_find_rcu(netdev_priv(br_dev), addr, vid);
+-	if (!f || test_bit(BR_FDB_LOCAL, &f->flags) ||
+-	    !br_switchdev_fdb_notifies(f))
+-		return NULL;
+-
+-	/* learned by a switchdev driver, which is not notified back */
+-	if (test_bit(BR_FDB_ADDED_BY_EXT_LEARN, &f->flags) &&
+-	    !test_bit(BR_FDB_ADDED_BY_USER, &f->flags))
++	if (!f || !br_switchdev_fdb_can_offload(f))
+ 		return NULL;
+ 
+ 	p = READ_ONCE(f->dst);
+@@ -203,8 +207,10 @@ br_switchdev_fdb_notify(struct net_bridge *br,
  {
  	struct switchdev_notifier_fdb_info item;
  
