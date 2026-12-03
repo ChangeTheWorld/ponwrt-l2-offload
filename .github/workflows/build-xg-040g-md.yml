@@ -1,0 +1,116 @@
+name: Build Nokia XG-040G-MD UBI
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - switchdev-l2-offload
+    paths:
+      - ".github/workflows/build-xg-040g-md.yml"
+      - "configs/an7581.config"
+      - "configs/release.config"
+      - "target/linux/airoha/image/an7581.mk"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-xg-040g-md-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Nokia XG-040G-MD UBI
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v6
+
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk \
+            gettext git g++-multilib gcc-multilib gperf help2man intltool \
+            libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev lld llvm ninja-build p7zip-full patch pkgconf \
+            python3 python3-docutils python3-pip python3-ply python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo \
+            uglifyjs unzip wget xmlto xxd zlib1g-dev zstd
+
+      - name: Cache source downloads
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: ponwrt-dl-an7581-${{ hashFiles('feeds.conf.default', 'configs/an7581.config', 'configs/release.config') }}
+          restore-keys: |
+            ponwrt-dl-an7581-
+
+      - name: Install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Load optional APK signing key
+        env:
+          PONWRT_APK_PRIVATE_KEY: ${{ secrets.PONWRT_APK_PRIVATE_KEY }}
+        run: |
+          if [ -n "$PONWRT_APK_PRIVATE_KEY" ]; then
+            umask 077
+            printf '%s\n' "$PONWRT_APK_PRIVATE_KEY" > private-key.pem
+            openssl ec -in private-key.pem -pubout -out public-key.pem
+          fi
+
+      - name: Configure AN7581 and XG-040G-MD UBI
+        run: |
+          set -euxo pipefail
+          ./scripts/kconfig.pl + configs/an7581.config configs/release.config > .config
+          make defconfig
+          grep -q '^CONFIG_TARGET_airoha_an7581=y$' .config
+          grep -q '^CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=y$' .config
+          echo "Selected Nokia XG-040G-MD UBI profile:"
+          grep -E 'CONFIG_TARGET_DEVICE_airoha_an7581_DEVICE_nokia_xg-040g-md-ubi=' .config
+
+      - name: Download source packages
+        run: make download -j"$(nproc)"
+
+      - name: Build firmware
+        run: make -j"$(nproc)"
+
+      - name: Collect and verify XG-040G-MD images
+        shell: bash
+        run: |
+          set -euo pipefail
+          target_dir="bin/targets/airoha/an7581"
+          test -d "$target_dir"
+          mkdir -p output
+          find "$target_dir" -maxdepth 1 -type f \
+            \( -iname '*nokia_xg-040g-md-ubi*' -o -name 'sha256sums' -o -name '*.manifest' -o -name '*.buildinfo' \) \
+            -exec cp -v {} output/ \;
+          if ! find output -maxdepth 1 -type f -iname '*nokia_xg-040g-md-ubi*' | grep -q .; then
+            echo "::error::No Nokia XG-040G-MD UBI image found."
+            echo "Available images:"
+            find "$target_dir" -maxdepth 1 -type f -printf '%f\n'
+            exit 1
+          fi
+          (cd output && sha256sum * > SHA256SUMS.local)
+          ls -lh output/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-nokia-xg-040g-md-ubi-${{ github.run_number }}
+          path: output/
+          if-no-files-found: error
+          retention-days: 30
