@@ -1,0 +1,122 @@
+name: Build PonWrt (XG-040G-MD Only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      clean_build:
+        description: "是否清理旧编译缓存（首次或换配置建议 true）"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      jobs_count:
+        description: "编译线程数（0 表示自动检测 CPU 核心数）"
+        required: false
+        default: "0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-xg-040g-md:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Free up disk space on runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install OpenWrt build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler flex gawk gcc-multilib \
+            g++-multilib gettext genisoimage git gperf haveged help2man intltool libelf-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev \
+            libncursesw5-dev libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-setuptools \
+            qemu-utils rsync scons unzip wget xmlto xxhash zlib1g-dev zstd
+
+      - name: Update and install feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target for XG-040G-MD only
+        run: |
+          # 如果仓库自带基础 .config，先备份；否则生成默认配置
+          [ -f .config ] && cp .config .config.orig || make defconfig
+
+          # 写入仅编译 Nokia XG-040G-MD (Airoha AN7581 / UBI) 的核心配置
+          # 若你仓库中该设备的 target 名不同，可先用 grep -rn "XG-040G-MD" target/linux/ 确认精确符号
+          cat >> .config << 'EOF'
+          CONFIG_TARGET_airoha=y
+          CONFIG_TARGET_airoha_an7581=y
+          CONFIG_TARGET_airoha_an7581_DEVICE_nokia_xg-040g-md=y
+          CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+          EOF
+
+          # 取消同平台其他设备，仅保留 XG-040G-MD
+          python3 - << 'PY'
+          with open(".config", "r", encoding="utf-8") as f:
+              lines = f.readlines()
+
+          out = []
+          for line in lines:
+              s = line.strip()
+              if s.startswith("CONFIG_TARGET_airoha_an7581_DEVICE_") and "xg-040g-md" not in s:
+                  continue
+              out.append(line)
+
+          with open(".config", "w", encoding="utf-8") as f:
+              f.writelines(out)
+          PY
+
+          make defconfig
+          grep -E "XG-040G-MD|CONFIG_TARGET_airoha" .config | head -n 20
+
+      - name: Optional clean build
+        if: ${{ inputs.clean_build == 'true' }}
+        run: |
+          make dirclean
+
+      - name: Download source packages
+        run: |
+          make download -j8
+          find dl -size -1024c -exec ls -lh {} + || true
+          find dl -size -1024c -delete
+
+      - name: Compile firmware for XG-040G-MD
+        run: |
+          if [ "${{ inputs.jobs_count }}" = "0" ] || [ -z "${{ inputs.jobs_count }}" ]; then
+            JOBS=$(nproc)
+          else
+            JOBS="${{ inputs.jobs_count }}"
+          fi
+          echo "Building with -j${JOBS}"
+          make -j${JOBS} || make -j1 V=s
+
+      - name: Collect XG-040G-MD firmware artifacts
+        run: |
+          mkdir -p output
+          find bin/targets -maxdepth 4 -type f \( \
+            -iname "*040g*" -o -iname "*xg-040g-md*" -o -iname "*.itb" -o -iname "*.bin" \
+            -o -iname "*.ubi" -o -name "sha256sums" -o -name "*.buildinfo" \
+          \) -exec cp -v {} output/ \;
+          ls -lh output/
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ponwrt-xg-040g-md-firmware
+          path: output/
+          if-no-files-found: error
